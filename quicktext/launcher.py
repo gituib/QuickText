@@ -524,7 +524,7 @@ class LauncherDialog(QDialog):
             item.setTextAlignment(Qt.AlignCenter)
             item.setSizeHint(QSize(0, _ROW_HEIGHT))
             self.list.addItem(item)
-        hidden = len(self.app_index.hidden_apps()) + len(self.file_index.hidden_files())
+        hidden = len(self.app_index.hidden_apps()) + self.file_index.hidden_count()
         self.btn_hidden.setText("已隐藏 %d 项" % hidden if hidden else "")
         self.btn_hidden.setVisible(hidden > 0)
         status = ""

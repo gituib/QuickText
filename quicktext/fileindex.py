@@ -1,21 +1,33 @@
-"""文件索引：后台扫描指定目录并缓存清单，支持按文件名、拼音、扩展名与目录搜索。
+"""文件索引：SQLite 存储（filedb）之上的 Qt 门面。
 
-索引只保存路径等本地元数据，不读取文件内容；缓存写在配置目录的 files.json。
+B 方案（SQLite 化）后的结构：
+- 存储全部在 files.db（WAL + FTS5 trigram），内存中不再驻留条目列表；
+- 磁盘扫描、JSON 迁移、差量清理全部在后台线程完成，主线程只收进度信号；
+- dirwatch 变更进入缓冲队列，3 秒聚批一次性增量写库（毫秒级/批），
+  彻底告别旧实现"每次变更全量重写 235MB JSON"的循环；
+- search/get 返回与旧实现字段同构的 dict，launcher/query 层零改动。
+
+对外信号保持不变：scan_finished(added, removed, total)、
+scanning_changed(bool)、scan_progress(label, done, total)。
 """
 import json
 import os
-import re
 import time
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
-from . import dirwatch, fuzzy, pinyin, query as Q, ranking, winapi as W
+from . import filedb
+from . import winapi as W
+from .dirwatch import DirWatchThread
+from .filedb import FileDB
 
-INDEX_FILE = "files.json"
-SAVE_DELAY = 700
-RESCAN_AFTER = 3600         # 秒：全盘索引较大，超过 1 小时再打开搜索时后台重扫
+INDEX_FILE = "files.json"          # 旧缓存（仅作一次性迁移来源）
+DB_FILE = "files.db"               # 新存储
 MAX_RESULTS = 60
-MAX_FILES = 500000          # 全盘索引上限，防止极端情况下占用过多内存
+MAX_FILES = 500000                 # 全盘索引上限，防极端情况占用过多
+RESCAN_AFTER = 3600                # 秒：超过 1 小时再打开搜索时后台重扫
+CHUNK = 20000                      # 后台线程每处理 N 条让出一次 GIL
+FLUSH_INTERVAL = 3000              # dirwatch 聚批写库间隔（毫秒）
 
 # 这些目录几乎不会放用户想找的文件，跳过它们可显著缩短全盘扫描时间
 SKIP_DIRS = {
@@ -24,7 +36,10 @@ SKIP_DIRS = {
     "onedrivetemp", ".git", ".svn", ".hg", ".idea", ".vscode", ".cache",
 }
 SKIP_FILE_PREFIXES = ("~$", "desktop.ini", "thumbs.db", ".ds_store")
-_SPLIT = re.compile(r"[\s\-_·（）()\[\]/\\,，.。:：]+")
+
+
+def db_file() -> str:
+    return os.path.join(W.config_dir(), DB_FILE)
 
 
 def index_file() -> str:
@@ -54,7 +69,7 @@ def quick_roots():
 def default_roots(include_network=False):
     """默认扫描本机所有固定盘根目录，与 Everything 的默认范围一致。
 
-    网络盘（映射的网络共享）默认不纳入，避免扫描时占用带宽；可在设置里开启。
+    网络盘（映射的网络共享）默认不纳入，避免扫描时占用带宽；可在设置里开启；
     非 Windows 环境没有盘符概念，退回用户主目录。
     """
     drives = W.local_drives(include_network=include_network)
@@ -82,8 +97,11 @@ def _skip_dir(name, fullpath):
 
 
 def collect_files(roots, seen=None, limit=None):
-    """在后台线程执行：遍历搜索目录，返回去重后的文件路径列表。
+    """遍历搜索目录，返回 (路径, 大小, 修改时间) 三元组列表（仅在后台线程调用）。
 
+    用 os.scandir 而非 os.walk：Windows 上 DirEntry 自带目录枚举缓存，
+    entry.stat(follow_symlinks=False) 不再发第二次系统调用，
+    50 万文件的元数据采集耗时大幅低于逐条 os.stat 的旧实现。
     seen 可跨批次共享以去重；limit 是全局条目上限（不是单批上限）。
     """
     found = []
@@ -92,437 +110,342 @@ def collect_files(roots, seen=None, limit=None):
     for base in roots:
         if not base or not os.path.isdir(base):
             continue
-        try:
-            walker = os.walk(base, topdown=True, followlinks=False)
-            for root, dirs, files in walker:
-                dirs[:] = [d for d in dirs if not _skip_dir(d, os.path.join(root, d))]
-                for fname in files:
-                    low = fname.lower()
-                    if low.startswith(SKIP_FILE_PREFIXES):
-                        continue
-                    path = os.path.join(root, fname)
-                    key = path.lower()
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    found.append(path)
-                    if len(seen) >= limit:
-                        return found
-        except OSError:
-            # 全盘扫描会碰到无权访问的目录，跳过即可，不放弃整个批次
-            continue
+        stack = [base]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if not _skip_dir(entry.name, entry.path):
+                                    stack.append(entry.path)
+                                continue
+                            if entry.name.lower().startswith(SKIP_FILE_PREFIXES):
+                                continue
+                            key = entry.path.lower()
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                found.append((entry.path, st.st_size, st.st_mtime))
+                            except OSError:
+                                found.append((entry.path, 0, 0))
+                            if len(seen) >= limit:
+                                return found
+                        except OSError:
+                            # 单个条目的权限/失效问题跳过，不影响整批
+                            continue
+            except OSError:
+                # 全盘扫描会碰到无权访问的目录，跳过即可，不放弃整个批次
+                continue
     return found
 
 
-def acronym(name: str) -> str:
-    """按分隔符拆词后取首字母：年度报告 2025.pdf→ndbg2025。
-
-    英文词只取首字母（Visual Studio Code→vsc）；中文段与纯数字词
-    （如年份 2025）保留完整，否则年份数字会被截成一位而搜不到。
-    """
-    out = []
-    for token in _SPLIT.split(name):
-        if not token:
-            continue
-        letters = pinyin.initials(token)
-        if letters:
-            if token[0].isascii() and not token.isdigit():
-                out.append(letters[0])
-            else:
-                out.append(letters)
-    return "".join(out).lower()
+def new_file(path, size=None, mtime=None) -> dict:
+    """构建含全部派生列的条目（filedb.make_entry 的兼容别名）。"""
+    return filedb.make_entry(path, size=size, mtime=mtime)
 
 
-def new_file(path: str, size=None, mtime=None) -> dict:
-    name = os.path.basename(path)
-    stem, ext = os.path.splitext(name)
-    if size is None or mtime is None:
-        try:
-            stat = os.stat(path)
-            size = int(stat.st_size) if size is None else size
-            mtime = float(stat.st_mtime) if mtime is None else mtime
-        except OSError:
-            size, mtime = size or 0, mtime or 0
-    return {
-        "key": path.lower(),
-        "name": name,
-        "path": path,
-        "dir": os.path.dirname(path),
-        "ext": ext.lower(),
-        "size": size,
-        "mtime": mtime,
-        "alias": "",
-        "pinned": False,
-        "hidden": False,
-        "useCount": 0,
-        "lastUsed": 0,
-    }
-
+# ---------------------------------------------------------------- 后台线程
 
 class _ScanThread(QThread):
-    """分批扫描：每完成一批立即发信号，界面可边扫边用。"""
+    """磁盘遍历 + 条目构建 + 直接写库，全程不占主线程也不饿死 UI。
 
-    batch_done = Signal(object, str, int, int)   # 路径列表, 批次名, 已完成批次数, 总批次数
+    每批（常用目录 / 每个盘根）完成后发信号；收尾在库内做差量清理。
+    """
 
-    def __init__(self, batches, parent=None):
+    batch_progress = Signal(str, int, int)        # 批次名, 已完成批次数, 总批次数
+    batch_count = Signal(int, int)                # 本批新增, 库内总数
+    finished_scan = Signal(bool, int)             # ok, 最终总数
+
+    def __init__(self, batches, db_path, parent=None):
         super().__init__(parent)
-        self.batches = batches      # [(批次名, [目录...]), ...]
-        self.ok = False
-        self._seen = set()
+        self.batches = batches                    # [(批次名, [目录...]), ...]
+        self.db_path = db_path
+        self.seen = set()
+        self._stop = False
+
+    def stop_soon(self):
+        self._stop = True
 
     def run(self):
+        db = FileDB(self.db_path)
+        ok = False
+        total = 0
         try:
-            total = len(self.batches)
+            n = len(self.batches)
             for index, (label, roots) in enumerate(self.batches, 1):
-                found = collect_files(roots, self._seen)
-                self.batch_done.emit(found, label, index, total)
-                if len(self._seen) >= MAX_FILES:
-                    break
-            self.ok = True
+                if self._stop or self.isInterruptionRequested():
+                    return
+                triples = collect_files(roots, self.seen)
+                added = 0
+                for i in range(0, len(triples), CHUNK):
+                    if self._stop or self.isInterruptionRequested():
+                        return
+                    entries = [new_file(p, size, mt) for p, size, mt in triples[i:i + CHUNK]]
+                    db.upsert_many(entries)
+                    added += len(entries)
+                    total = db.count()
+                    time.sleep(0)                 # 让出 GIL，UI 不受影响
+                if added:
+                    self.batch_count.emit(added, total)
+                self.batch_progress.emit(label, index, n)
+            # 差量清理：删除不在本轮扫描结果里的条目；数量记入 meta 供收尾汇报
+            removed = db.delete_missing(self.seen)
+            db.set_meta("removed_last", removed)
+            total = db.count()
+            ok = True
         except Exception:
-            self.ok = False
+            ok = False
+        finally:
+            db.close()
+            self.finished_scan.emit(ok, total)
 
 
-class _SaveThread(QThread):
-    """后台序列化写盘：50 万条约 5 秒，不能卡住界面。"""
+class _MigrateThread(QThread):
+    """旧 files.json 一次性迁移进 files.db；完成后由主线程改名保留原件。"""
 
-    def __init__(self, path, payload, parent=None):
+    migrated = Signal(int, int)                   # 条目数, scannedAt
+    failed = Signal()
+
+    def __init__(self, json_path, db_path, parent=None):
         super().__init__(parent)
-        self.path = path
-        self.payload = payload
-        self.ok = False
+        self.json_path = json_path
+        self.db_path = db_path
 
     def run(self):
         try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(self.payload, fh, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, self.path)
-            self.ok = True
-        except OSError:
-            self.ok = False
-
-
-class _LoadThread(QThread):
-    """后台加载 files.json：50 万条解析加预计算要几十秒，不能卡住界面。"""
-
-    load_done = Signal(object)   # (files, by_key, scannedAt, roots_saved)
-
-    def __init__(self, path, parent=None):
-        super().__init__(parent)
-        self.path = path
-        self.ok = False
-
-    def run(self):
-        try:
-            with open(self.path, "r", encoding="utf-8-sig") as fh:
+            with open(self.json_path, "r", encoding="utf-8-sig") as fh:
                 data = json.load(fh)
-            files, by_key = FileIndex._parse_entries(data if isinstance(data, dict) else {})
-            scannedAt = int(data.get("scannedAt") or 0) if isinstance(data, dict) else 0
+            if not isinstance(data, dict):
+                data = {}
+            items = data.get("files") or []
+            db = FileDB(self.db_path)
+            for i in range(0, len(items), CHUNK):
+                entries = []
+                for item in items[i:i + CHUNK]:
+                    if not isinstance(item, dict) or not item.get("path"):
+                        continue
+                    path = str(item["path"])
+                    e = new_file(path, item.get("size"), item.get("mtime"))
+                    e["key"] = str(item.get("key") or e["key"])
+                    e["alias"] = str(item.get("alias") or "")
+                    e["pinned"] = bool(item.get("pinned", False))
+                    e["hidden"] = bool(item.get("hidden", False))
+                    e["useCount"] = int(item.get("useCount") or 0)
+                    e["lastUsed"] = int(item.get("lastUsed") or 0)
+                    if e["alias"]:
+                        f = filedb.compute_fields(e["name"], e["alias"])
+                        e["_alias_l"] = f["alias_l"]
+                        e["_alias_pinyin_full"] = f["appyfull"]
+                    entries.append(e)
+                db.upsert_many(entries)
+                time.sleep(0)
+            scanned_at = int(data.get("scannedAt") or 0)
             roots_saved = [str(r) for r in (data.get("roots") or [])]
-            self.load_done.emit((files, by_key, scannedAt, roots_saved))
-            self.ok = True
+            db.set_meta("scannedAt", scanned_at)
+            db.set_meta("roots", json.dumps(roots_saved))
+            count = db.count()
+            db.close()
+            self.migrated.emit(count, scanned_at)
         except Exception:
-            # 解析失败也要解除主线程的"加载中"状态，空结果会让 needs_scan
-            # 判定为真并自动触发重扫，相当于放弃旧缓存
-            self.load_done.emit(([], {}, 0, []))
-            self.ok = False
+            self.failed.emit()
 
+
+class _FlushThread(QThread):
+    """dirwatch 聚批落库：isfile/stat/拼音/写库全部离开主线程。
+
+    一批一次事务，毫秒级；跑完后由主线程收 scan_finished。
+    """
+
+    done = Signal(int, int, int)                  # 新增, 删除, 总数
+
+    def __init__(self, changes, db_path, parent=None):
+        super().__init__(parent)
+        self.changes = changes
+        self.db_path = db_path
+
+    def run(self):
+        db = FileDB(self.db_path)
+        try:
+            add_entries, del_keys, mods = [], set(), []
+            for action, path in self.changes:
+                key = path.lower()
+                if key in del_keys:
+                    continue
+                if action in ("added", "renamed_new", "modified"):
+                    if not os.path.isfile(path):
+                        continue
+                    if db.exists(key):
+                        if action == "modified":
+                            try:
+                                st = os.stat(path)
+                                mods.append((st.st_size, st.st_mtime, key))
+                            except OSError:
+                                pass
+                        continue
+                    try:
+                        st = os.stat(path)
+                        add_entries.append(new_file(path, st.st_size, st.st_mtime))
+                    except OSError:
+                        continue
+                else:
+                    del_keys.add(key)
+            if del_keys:
+                db.delete_keys(list(del_keys))
+            for size, mtime, key in mods:
+                db.update_size_mtime(key, size, mtime)   # 保留别名/置顶/使用次数
+            if add_entries:
+                db.upsert_many(add_entries)              # 冲突时保留用户元数据
+            if del_keys or mods or add_entries:
+                db.set_meta("scannedAt", int(time.time()))
+                self.done.emit(len(add_entries), len(del_keys), db.count())
+        except Exception:
+            pass
+        finally:
+            db.close()
+
+
+# ---------------------------------------------------------------- 门面
 
 class FileIndex(QObject):
-    """文件清单的加载、扫描合并、评分搜索与元数据写盘。"""
+    """SQLite 索引的 QObject 门面：懒建库、后台扫描/迁移、dirwatch 聚批增量。"""
 
-    scan_finished = Signal(int, int, int)   # 新增、移除、总数
+    scan_finished = Signal(int, int, int)         # 新增、移除、总数
     scanning_changed = Signal(bool)
-    scan_progress = Signal(str, int, int)   # 批次名, 已完成批次数, 总批次数
+    scan_progress = Signal(str, int, int)         # 批次名, 已完成批次数, 总批次数
 
     def __init__(self, path=None, roots=None, include_network=False):
         super().__init__()
-        self.path = path or index_file()
+        # path 兼容旧调用：传 files.json 时映射到同目录 files.db 并做迁移
+        if path and str(path).endswith(".json"):
+            self.legacy_json = str(path)
+            self.db_path = self.legacy_json[:-5] + ".db"
+        elif path:
+            self.legacy_json = ""
+            self.db_path = str(path)
+        else:
+            self.db_path = db_file()
+            self.legacy_json = index_file()
+        self.roots = effective_roots(roots, include_network)
         self._configured_roots = [str(r) for r in (roots or [])]
         self.include_network = bool(include_network)
-        self.roots = effective_roots(self._configured_roots, self.include_network)
-        self.files = []
-        self._by_key = {}           # key -> entry，避免 50 万条线性查找
-        self.scannedAt = 0
-        self._roots_saved = []
-        self._scanning = False
-        self._thread = None
-        self._watcher = None
-        self._save_thread = None
-        self._save_pending = False
         self.progress_label = ""
         self.progress_done = 0
         self.progress_total = 0
-        self._save_timer = QTimer(self)
-        self._save_timer.setSingleShot(True)
-        self._save_timer.setInterval(SAVE_DELAY)
-        self._save_timer.timeout.connect(self._flush)
-        # 内存优化：启动时不加载 files.json。50 万条索引在内存里约占 700MB，
-        # 而多数会话只输入短语、不用速搜；改为首次用到时后台加载。
-        self._loaded = False
-        self._loading = False
+        self._roots_saved = []
+
+        self._db = None                 # 延迟创建：不碰速搜的会话完全不建库
+        self._ready = False             # 库已可用（打开或迁移完成）
+        self._loading = False           # 迁移进行中（保持旧 loading 语义）
+        self._scanning = False
+        self._scan_thread = None
+        self._migrate_thread = None
+        self._flush_thread = None
+        self._watcher = None
         self._stopped = False
         self._pending_scan = False
-        self._load_thread = None
 
-    # ---------------------------------------------------------------- io
-    @staticmethod
-    def _parse_entries(data):
-        """把 JSON 清单解析成条目列表；供同步 load 与后台加载线程共用。"""
-        files, by_key = [], {}
-        for item in data.get("files") or []:
-            if not isinstance(item, dict) or not item.get("path"):
-                continue
-            path = str(item["path"])
-            # 不逐条 os.path.isfile：50 万次系统调用要 7+ 秒，改用扫描结束后统一清理
-            entry = new_file(path, item.get("size"), item.get("mtime"))
-            entry["key"] = str(item.get("key") or entry["key"])
-            entry["alias"] = str(item.get("alias") or "")
-            entry["pinned"] = bool(item.get("pinned", False))
-            entry["hidden"] = bool(item.get("hidden", False))
-            entry["useCount"] = int(item.get("useCount") or 0)
-            entry["lastUsed"] = int(item.get("lastUsed") or 0)
-            FileIndex._prepare(entry)
-            files.append(entry)
-            by_key[entry["key"]] = entry
-        return files, by_key
+        # dirwatch 变更缓冲 + 聚批定时器
+        self._pending_changes = []
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(FLUSH_INTERVAL)
+        self._flush_timer.timeout.connect(self._flush_changes)
 
-    def load(self):
-        data = {}
-        try:
-            with open(self.path, "r", encoding="utf-8-sig") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        self.scannedAt = int(data.get("scannedAt") or 0)
-        self._roots_saved = [str(r) for r in (data.get("roots") or [])]
-        self.files, self._by_key = self._parse_entries(data)
-        self._loaded = True
-
-    def ensure_loaded(self):
-        """首次用到文件索引时才加载缓存；加载完成后按需触发重扫。
-
-        没有缓存文件时直接进入扫描流程；有缓存则后台线程加载，
-        完成后若索引过期（needs_scan）自动开始重扫。
-        """
-        if self._stopped:
-            return
-        if self._loaded:
-            return
-        if self._loading:
-            return
-        if not os.path.isfile(self.path):
-            self._loaded = True
-            if self.needs_scan():
-                self.start_scan()
-            return
-        self._loading = True
-        self._load_thread = _LoadThread(self.path, self)
-        self._load_thread.load_done.connect(self._on_load_done)
-        self._load_thread.start()
-
-    def _on_load_done(self, payload):
-        files, by_key, scannedAt, roots_saved = payload
-        self.files = files
-        self._by_key = by_key
-        self.scannedAt = scannedAt
-        self._roots_saved = roots_saved
-        self._loaded = True
-        self._loading = False
-        thread = self._load_thread
-        self._load_thread = None
-        if thread is not None:
-            thread.deleteLater()
-        if self._stopped:
-            return
-        # 通知界面缓存已就绪（速搜窗口开着时会自动刷新一次结果）
-        self.scan_finished.emit(0, 0, len(self.files))
-        if self._pending_scan or self.needs_scan():
-            self._pending_scan = False
-            self.start_scan()
+    # ------------------------------------------------------------ 库访问
+    def _database(self):
+        if self._db is None:
+            self._db = FileDB(self.db_path)
+        return self._db
 
     @property
     def loading(self):
         return self._loading
 
     @property
+    def scanning(self):
+        return self._scanning
+
+    @property
     def loaded(self):
-        return self._loaded
+        return self._ready
 
-    @staticmethod
-    def _prepare(entry):
-        """预计算匹配字段，避免每次按键都重复算拼音。"""
-        stem, _ext = os.path.splitext(entry["name"])
-        entry["_name_l"] = entry["name"].lower()
-        entry["_stem_l"] = stem.lower()
-        entry["_dir_l"] = entry["dir"].lower()
-        entry["_alias_l"] = entry["alias"].lower()
-        entry["_kind"] = "file"
-        entry["_pinyin"] = pinyin.initials(stem)
-        entry["_pinyin_full"] = pinyin.full(stem)
-        entry["_alias_pinyin_full"] = pinyin.full(entry["alias"]) if entry["alias"] else ""
-        entry["_acronym"] = acronym(stem)
+    def count(self, hidden=False):
+        if not self._ready:
+            return 0
+        return self._database().count(hidden=hidden)
 
-    def _payload(self):
-        return {
-            "version": 1,
-            "scannedAt": int(self.scannedAt),
-            "roots": list(self.roots),
-            "files": [{k: v for k, v in entry.items() if not k.startswith("_")}
-                      for entry in self.files],
-        }
+    # ------------------------------------------------------------ 加载/迁移
+    def ensure_loaded(self):
+        """首次用到文件索引时才建库：迁移旧 JSON 或按过期状态触发后台重扫。
 
-    def _write_sync(self, payload):
-        tmp = self.path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                # 紧凑格式：50 万条从 300MB 降到约 130MB，写盘时间减半
-                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, self.path)
-            return True
-        except OSError:
-            return False
-
-    def save(self):
-        """后台写盘：序列化 50 万条要 5 秒，不能阻塞界面。"""
-        if not self._loaded and not self.files:
-            return      # 缓存未加载且无扫描数据，不能拿空列表覆盖旧缓存
-        payload = self._payload()
-        thread = self._save_thread
-        if thread is not None and thread.isRunning():
-            self._save_pending = True
+        只要旧 files.json 还在就必须走迁移（迁移成功的标志是它被改名为
+        .imported；中途退出留下半成品 db 时重迁移是幂等的）。
+        """
+        if self._stopped or self._ready or self._loading:
             return
-        self._start_save(payload)
+        if not os.path.isfile(self.legacy_json):
+            self._open_db()
+            return
+        self._loading = True
+        self._migrate_thread = _MigrateThread(self.legacy_json, self.db_path, self)
+        self._migrate_thread.migrated.connect(self._on_migrated)
+        self._migrate_thread.failed.connect(self._on_migrate_failed)
+        self._migrate_thread.start()
 
-    def _start_save(self, payload):
-        thread = _SaveThread(self.path, payload, self)
-        thread.finished.connect(self._on_save_done)
-        self._save_thread = thread
-        thread.start()
+    def _open_db(self):
+        db = self._database()
+        self._ready = True
+        try:
+            self._roots_saved = json.loads(db.get_meta("roots") or "[]")
+        except ValueError:
+            self._roots_saved = []
+        # 通知界面缓存已就绪（速搜窗口开着时会自动刷新一次结果）
+        self.scan_finished.emit(0, 0, db.count())
+        if self.needs_scan():
+            self.start_scan()
 
-    def _on_save_done(self):
-        thread = self._save_thread
+    def _on_migrated(self, count, _scanned_at):
+        self._loading = False
+        thread = self._migrate_thread
+        self._migrate_thread = None
         if thread is not None:
             thread.deleteLater()
-            self._save_thread = None
-        if self._save_pending:
-            self._save_pending = False
-            self.save()
-
-    def schedule_save(self):
-        self._save_timer.start()
-
-    def _flush(self):
         try:
-            self.save()
-        except Exception:
+            if count and os.path.isfile(self.legacy_json):
+                os.replace(self.legacy_json, self.legacy_json + ".imported")
+        except OSError:
             pass
-
-    def flush(self):
-        """同步落盘：退出前调用，保证最终快照一定写完整。"""
-        if self._save_timer.isActive():
-            self._save_timer.stop()
-        if not self._loaded and not self.files:
-            return      # 缓存未加载且无扫描数据，不能拿空列表覆盖旧缓存
-        thread = self._save_thread
-        if thread is not None and thread.isRunning():
-            thread.wait(20000)
-        self._save_pending = False
-        self._write_sync(self._payload())
-
-    def stop(self):
-        """退出前先等后台加载/扫描收尾，再落盘，避免丢失最后一批结果。"""
-        self._stopped = True
-        watcher = self._watcher
-        if watcher is not None:
-            watcher.stop()
-            watcher.wait(1500)
-            self._watcher = None
-        thread = self._load_thread
-        if thread is not None and thread.isRunning():
-            thread.wait(20000)
-        thread = self._thread
-        if thread is not None and thread.isRunning():
-            thread.wait(3000)
-        self.flush()
-
-    def watch_roots(self):
-        """只监听常用目录：全盘递归监听句柄开销过大，其余靠定时重扫。"""
-        if self._configured_roots:
-            return list(self.roots)
-        return [r for r in quick_roots() if os.path.isdir(r)]
-
-    def start_watch(self):
-        """启动目录变更监听；目录变更时自动重启。"""
-        roots = self.watch_roots()
-        if not roots:
+        if self._stopped:
             return
-        if self._watcher is not None and self._watcher.isRunning():
-            if list(self._watcher.roots) == roots:
-                return
-            self._watcher.stop()
-            self._watcher.wait(1500)
-        self._watcher = dirwatch.DirWatchThread(roots, self)
-        self._watcher.changes.connect(self._on_dir_changes)
-        self._watcher.overflow.connect(self.rebuild)
-        self._watcher.start()
+        self._open_db()
 
-    def _on_dir_changes(self, changes):
-        if not self._loaded:
-            # 缓存尚未加载：此时改动会在下次全量扫描时自然纳入，
-            # 往空列表里增量添加再落盘会覆盖掉完整缓存
-            return
-        by_key = self._by_key
-        dirty = False
-        for action, path in changes:
-            key = path.lower()
-            if action in ("added", "renamed_new", "modified"):
-                if not os.path.isfile(path):
-                    continue
-                if key in by_key:
-                    if action == "modified":
-                        fresh = new_file(path)
-                        by_key[key]["size"] = fresh["size"]
-                        by_key[key]["mtime"] = fresh["mtime"]
-                        dirty = True
-                    continue
-                entry = new_file(path)
-                self._prepare(entry)
-                self.files.append(entry)
-                by_key[key] = entry
-                dirty = True
-            else:
-                entry = by_key.get(key)
-                if entry is None:
-                    continue
-                # 重绑定新列表而非原地 remove，理由同上：避免与搜索线程的遍历竞态
-                self.files = [e for e in self.files if e is not entry]
-                del by_key[key]
-                dirty = True
-        if dirty:
-            self.scannedAt = int(time.time())
-            self.schedule_save()
-            self.scan_finished.emit(0, 0, len(self.files))
-
-    # -------------------------------------------------------------- scan
-    def set_roots(self, roots, include_network=None):
-        self._configured_roots = [str(r) for r in (roots or [])]
-        if include_network is not None:
-            self.include_network = bool(include_network)
-        self.roots = effective_roots(self._configured_roots, self.include_network)
+    def _on_migrate_failed(self):
+        self._loading = False
+        thread = self._migrate_thread
+        self._migrate_thread = None
+        if thread is not None:
+            thread.deleteLater()
+        if not self._stopped:
+            self._open_db()       # 迁移失败：空库启动 + 自动重扫，不阻塞使用
 
     def needs_scan(self) -> bool:
-        if not self._loaded:
+        if not self._ready:
             return True
-        if not self.files or not self.scannedAt:
+        db = self._database()
+        if db.count() == 0:
             return True
         if self._roots_saved != list(self.roots):
             return True
-        return (time.time() - self.scannedAt) > RESCAN_AFTER
+        scanned_at = int(db.get_meta("scannedAt") or 0)
+        if not scanned_at:
+            return True
+        return (time.time() - scanned_at) > RESCAN_AFTER
 
+    # ------------------------------------------------------------ 扫描
     def _scan_batches(self):
         """第一批常用目录，其后每个盘根各一批，保证高频文件先可用。"""
         if self._configured_roots:
@@ -542,8 +465,7 @@ class FileIndex(QObject):
         if self._stopped:
             return False
         if self._loading:
-            # 缓存还在后台加载：等加载完成后再扫，避免丢掉旧缓存里的
-            # 置顶、别名与使用次数等用户元数据
+            # 迁移还在进行：等完成后再扫，避免丢掉缓存里的置顶/别名/使用次数
             self._pending_scan = True
             return False
         if self._scanning:
@@ -556,191 +478,184 @@ class FileIndex(QObject):
         self.progress_done, self.progress_total = 0, len(batches)
         self.scanning_changed.emit(True)
         self.scan_progress.emit(self.progress_label, 0, len(batches))
-        self._thread = _ScanThread(batches, self)
-        self._thread.batch_done.connect(self._on_batch_done)
-        self._thread.finished.connect(self._on_scan_done)
-        self._thread.start()
+        self._scan_thread = _ScanThread(batches, self.db_path, self)
+        self._scan_thread.batch_progress.connect(self._on_batch_progress)
+        self._scan_thread.batch_count.connect(self._on_batch_count)
+        self._scan_thread.finished_scan.connect(self._on_scan_done)
+        self._scan_thread.start()
         return True
 
-    @property
-    def scanning(self):
-        return self._scanning
-
-    def _on_batch_done(self, found, label, done, total):
-        """每批扫完立即并入索引并落盘，后续批次继续后台扫描。"""
+    def _on_batch_progress(self, label, done, total):
         self.progress_label, self.progress_done, self.progress_total = label, done, total
         self.scan_progress.emit(label, done, total)
-        if not found:
-            return
-        by_key = self._by_key
-        added = 0
-        for path in found:
-            key = path.lower()
-            if key in by_key:
-                continue
-            entry = new_file(path)
-            self._prepare(entry)
-            self.files.append(entry)
-            by_key[key] = entry
-            added += 1
-        if added:
-            # 用 sorted 重绑定新列表而非原地 sort：搜索线程可能正持有旧列表
-            # 引用遍历，原地排序会造成竞态；重绑定对读方无感
-            self.files = sorted(self.files,
-                                key=lambda e: (not e["pinned"], e["name"].lower()))
-            self.scannedAt = int(time.time())
-            self._roots_saved = list(self.roots)
-            # 渐进期间不逐批写盘（50 万条每批写一次会浪费几十秒），最后统一保存
-            self.scan_finished.emit(added, 0, len(self.files))
 
-    def _on_scan_done(self):
-        thread = self._thread
+    def _on_batch_count(self, added, _total):
+        if added:
+            self.scan_finished.emit(added, 0, self.count())
+
+    def _on_scan_done(self, ok, total):
         self._scanning = False
-        self._thread = None
+        thread = self._scan_thread
+        self._scan_thread = None
+        if thread is not None:
+            thread.deleteLater()
         self.scanning_changed.emit(False)
-        if thread is None:
+        if not ok or self._stopped:
             return
-        ok = thread.ok
-        thread.deleteLater()
-        if not ok:
-            return
-        # 清理已不在扫描结果中的条目。用 seen 集合做 O(1) 判断，
-        # 只对少量"不在结果中"的条目补做 isfile（兼容扫描期间 dirwatch 新增），
-        # 避免对 50 万条逐条 os.path.isfile（实测 40 万次要 7.6 秒）。
-        seen = getattr(thread, "_seen", None)
-        if seen is None:
-            kept = self.files
-        else:
-            kept = [entry for entry in self.files
-                    if entry["key"] in seen or os.path.isfile(entry["path"])]
-        removed = len(self.files) - len(kept)
-        if removed:
-            self.files = kept
-            self._by_key = {entry["key"]: entry for entry in kept}
-        self.scannedAt = int(time.time())
+        db = self._database()
+        removed = int(db.get_meta("removed_last") or 0)
+        db.set_meta("removed_last", 0)
+        db.set_meta("scannedAt", int(time.time()))
+        db.set_meta("roots", json.dumps(list(self.roots)))
         self._roots_saved = list(self.roots)
-        self.save()
-        if removed:
-            self.scan_finished.emit(0, removed, len(self.files))
+        self.scan_finished.emit(0, removed, total)
+        if self._pending_scan:
+            self._pending_scan = False
+            self.start_scan()
 
     def rebuild(self):
         return self.start_scan()
 
-    # ------------------------------------------------------------ query
-    def get(self, key):
-        return self._by_key.get(key)
+    def set_roots(self, roots, include_network=None):
+        self._configured_roots = [str(r) for r in (roots or [])]
+        if include_network is not None:
+            self.include_network = bool(include_network)
+        self.roots = effective_roots(self._configured_roots, self.include_network)
 
-    @staticmethod
-    def _score_token(entry, token):
-        # 用户输入保留原样传进来，必须先小写化再与小写字段比较
-        token = token.lower()
-        name, alias = entry["_name_l"], entry["_alias_l"]
-        if token == name or (alias and token == alias):
-            score = 1000
-        elif name.startswith(token) or (alias and alias.startswith(token)):
-            score = 900
-        elif entry["_acronym"].startswith(token):
-            score = 850
-        elif entry["_pinyin"].startswith(token):
-            score = 800
-        elif entry["_pinyin_full"].startswith(token) or entry["_alias_pinyin_full"].startswith(token):
-            score = 780
-        elif token in name or (alias and token in alias):
-            score = 700
-        elif token in entry["_pinyin"]:
-            score = 600
-        elif token in entry["_pinyin_full"] or token in entry["_alias_pinyin_full"]:
-            score = 580
-        elif token in entry["_acronym"]:
-            score = 550
-        elif token.startswith(".") and token[1:] and entry["ext"] == token:
-            score = 500
-        elif token in entry["_dir_l"]:
-            score = 400
-        else:
-            score = fuzzy.fuzzy_hit(token, (entry["_name_l"], entry["_alias_l"],
-                                            entry["_pinyin_full"], entry["_alias_pinyin_full"],
-                                            entry["_pinyin"], entry["_acronym"]))
-            if not score:
-                return 0
-        if entry["pinned"]:
-            score += 300
-        return score + ranking.smart_weight(entry)
+    # ------------------------------------------------------------ dirwatch
+    def watch_roots(self):
+        """只监听常用目录：全盘递归监听句柄开销过大，其余靠定时重扫。"""
+        if self._configured_roots:
+            return list(self.roots)
+        return [r for r in quick_roots() if os.path.isdir(r)]
+
+    def start_watch(self):
+        """启动目录变更监听；目录变更时自动重启。"""
+        roots = self.watch_roots()
+        if not roots:
+            return
+        if self._watcher is not None and self._watcher.isRunning():
+            if list(self._watcher.roots) == roots:
+                return
+            self._watcher.stop()
+            self._watcher.wait(1500)
+        self._watcher = DirWatchThread(roots, self)
+        self._watcher.changes.connect(self._on_dir_changes)
+        self._watcher.overflow.connect(self.rebuild)   # 缓冲溢出：全量重扫兜底
+        self._watcher.start()
+
+    def _on_dir_changes(self, changes):
+        """主线程只做入队；写库交给聚批定时器，避免风暴期逐条落库。"""
+        if not self._ready:
+            return                  # 未建库：改动会在下次重扫自然纳入
+        self._pending_changes.extend(changes)
+        self._flush_timer.start()
+
+    def _flush_changes(self):
+        """主线程只取出缓冲并派发后台线程；写库完成后若又攒了一批则续跑。"""
+        changes, self._pending_changes = self._pending_changes, []
+        if not changes or self._stopped or not self._ready:
+            return
+        if self._flush_thread is not None and self._flush_thread.isRunning():
+            # 上一批还在写：新改动并入缓冲，等它的收尾回调再派发，避免并发写序错乱
+            self._pending_changes = changes + self._pending_changes
+            self._flush_timer.start(FLUSH_INTERVAL)
+            return
+        self._flush_thread = _FlushThread(changes, self.db_path, self)
+        self._flush_thread.done.connect(self._on_flush_done)
+        self._flush_thread.start()
+
+    def _on_flush_done(self, added, removed, _total):
+        thread = self._flush_thread
+        self._flush_thread = None
+        if thread is not None:
+            thread.deleteLater()
+        if self._stopped:
+            return
+        if added or removed:
+            self.scan_finished.emit(added, removed, self.count())
+        if self._pending_changes:
+            self._flush_timer.start(0)
+
+    # ------------------------------------------------------------ 查询
+    def search(self, keyword, limit=MAX_RESULTS):
+        if not self._ready:
+            self.ensure_loaded()
+            return []
+        return self._database().search(keyword, limit=limit)
+
+    def get(self, key):
+        if not self._ready:
+            return None
+        return self._database().get(key)
 
     def visible_files(self):
-        self.ensure_loaded()
-        return [entry for entry in self.files if not entry["hidden"]]
-
-    @staticmethod
-    def _quick_hit(entry, token):
-        """廉价预筛：token 是否可能命中该条目的任一常规匹配字段。
-
-        字段集合与 _score_token 的常规命中路径一致；宁可多筛不可漏。
-        单个 `in` 是 C 级操作，比完整的十多个分支评分快数倍。
-        """
-        return (token in entry["_name_l"] or token in entry["_alias_l"] or
-                token in entry["_acronym"] or token in entry["_pinyin"] or
-                token in entry["_pinyin_full"] or token in entry["_alias_pinyin_full"] or
-                token in entry["ext"] or token in entry["_dir_l"])
-
-    def search(self, keyword, limit=MAX_RESULTS):
-        """搜索文件。keyword 支持布尔语法与字段过滤，评分沿用原有加权。"""
-        expr = Q.parse(keyword)
-        entries = self.visible_files()
-        if expr.is_all():
-            entries.sort(key=lambda e: (not e["pinned"], -ranking.smart_weight(e),
-                                        e["name"].lower()))
-            return entries[:limit]
-        # 两段式：先用「必要条件」文本词廉价筛候选，再完整评分。
-        # required_text_terms 只取 AND 链上的 text 词，保证不漏结果。
-        # 3–12 字符的词可能触发 fuzzy 编辑距离容错（in 判断筛不出来），跳过预筛。
-        required = expr.required_text_terms()
-        if required and not any(fuzzy.MIN_LEN <= len(t) <= fuzzy.MAX_LEN for t in required):
-            entries = [e for e in entries
-                       if all(self._quick_hit(e, token) for token in required)]
-        scored = []
-        for entry in entries:
-            matched, total = Q.evaluate(expr, entry, self._score_token)
-            if matched:
-                scored.append((total, entry))
-        scored.sort(key=lambda pair: (-pair[0], len(pair[1]["name"]),
-                                      pair[1]["name"].lower()))
-        return [entry for _score, entry in scored[:limit]]
+        if not self._ready:
+            self.ensure_loaded()
+            return []
+        return self._database().visible_entries()
 
     def hidden_files(self):
-        self.ensure_loaded()
-        return [entry for entry in self.files if entry["hidden"]]
+        if not self._ready:
+            self.ensure_loaded()
+            return []
+        return self._database().hidden_entries()
 
-    # ----------------------------------------------------------- mutate
+    def hidden_count(self):
+        """隐藏条目总数（列表 UI 用 hidden_files 限量取，计数要精确）。"""
+        if not self._ready:
+            return 0
+        return self._database().count(hidden=True)
+
+    # ------------------------------------------------------------ 元数据
     def record_use(self, key):
-        entry = self.get(key)
-        if entry is None:
+        if not self._ready:
             return
-        entry["useCount"] = int(entry["useCount"] or 0) + 1
-        entry["lastUsed"] = int(time.time())
-        self.schedule_save()
+        self._database().record_use(key)
 
     def set_alias(self, key, alias):
-        entry = self.get(key)
-        if entry is None:
+        if not self._ready:
             return False
-        entry["alias"] = str(alias or "").strip()
-        self._prepare(entry)
-        self.save()
+        self._database().set_alias(key, alias)
         return True
 
     def set_pinned(self, key, pinned):
-        entry = self.get(key)
-        if entry is None:
+        if not self._ready:
             return False
-        entry["pinned"] = bool(pinned)
-        self.save()
+        self._database().set_flag(key, "pinned", pinned)
         return True
 
     def set_hidden(self, key, hidden):
-        entry = self.get(key)
-        if entry is None:
+        if not self._ready:
             return False
-        entry["hidden"] = bool(hidden)
-        self.save()
+        self._database().set_flag(key, "hidden", hidden)
         return True
+
+    # ------------------------------------------------------------ 退出
+    def flush(self):
+        """收尾：停定时器并把缓冲派发落库（非阻塞）。"""
+        if self._flush_timer.isActive():
+            self._flush_timer.stop()
+        self._flush_changes()
+
+    def stop(self):
+        self._stopped = True
+        if self._watcher is not None:
+            self._watcher.stop()
+            self._watcher.wait(1500)
+            self._watcher = None
+        thread = self._migrate_thread
+        if thread is not None and thread.isRunning():
+            thread.wait(20000)
+        thread = self._scan_thread
+        if thread is not None:
+            thread.stop_soon()
+            if thread.isRunning():
+                thread.wait(5000)
+        self.flush()
+        thread = self._flush_thread
+        if thread is not None and thread.isRunning():
+            thread.wait(5000)
+        if self._db is not None:
+            self._db.close()
+            self._db = None

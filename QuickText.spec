@@ -74,7 +74,7 @@ a = Analysis(
                    'quicktext.phrase_dialog', 'quicktext.settings_dialog',
                    'quicktext.inputsim', 'quicktext.hotkeyedit',
                    'quicktext.appindex', 'quicktext.launcher',
-                   'quicktext.fileindex', 'quicktext.dirwatch', 'quicktext.query',
+                   'quicktext.fileindex', 'quicktext.filedb', 'quicktext.dirwatch', 'quicktext.query',
                    'quicktext.ranking', 'quicktext.fuzzy',
                    'quicktext.store', 'quicktext.theme', 'quicktext.winapi',
                    'quicktext.pinyin', 'quicktext.pinyin_data',

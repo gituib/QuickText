@@ -1,5 +1,6 @@
 """filedb.py 自测：建库、写入、三类查询路径、元数据更新、跨线程连接，
-以及与旧 JSON 实现的搜索保真度对比（结果 key 序列必须一致）。
+以及与「旧算法参考实现」（纯 Python 全表扫描，与 JSON 版逻辑一致）的
+搜索保真度对比（结果 key 序列必须一致）。
 
 运行：python tools/test_filedb.py
 """
@@ -19,7 +20,7 @@ from PySide6.QtCore import QCoreApplication  # noqa: E402
 app = QCoreApplication.instance() or QCoreApplication([])
 
 from quicktext import filedb as FD          # noqa: E402
-from quicktext.fileindex import FileIndex   # noqa: E402
+from quicktext import query as Q            # noqa: E402
 
 CN_WORDS = ["年度报告", "会议纪要", "项目计划", "合同模板", "发票", "简历",
             "备忘录", "数据备份", "配置说明", "设计方案"]
@@ -66,20 +67,26 @@ def make_corpus(n=800, base_dir=None):
     return entries
 
 
-def corpus_to_old(entries):
-    """把条目集合灌进旧实现（dict 驻留版）以便对比。"""
-    idx = FileIndex.__new__(FileIndex)
-    idx.files = [dict(e) for e in entries]
-    idx._by_key = {e["key"]: idx.files[i] for i, e in enumerate(idx.files)}
-    idx.scannedAt = int(time.time())
-    idx.roots = []
-    idx._roots_saved = []
-    idx._loaded = True
-    idx._loading = False
-    idx._stopped = False
-    idx._save_timer = None
-    idx.path = os.devnull
-    return idx
+def reference_search(entries, keyword, limit=60):
+    """旧 JSON 版 search() 的逐行等价实现（全表 Python 扫描），作为保真基准。"""
+    from quicktext import ranking
+    expr = Q.parse(keyword)
+    vis = [e for e in entries if not e["hidden"]]
+    if expr.is_all():
+        vis.sort(key=lambda e: (not e["pinned"], -ranking.smart_weight(e),
+                                e["name"].lower()))
+        return vis[:limit]
+
+    def _score(entry, token):
+        return FD.score_token(entry, token)
+
+    scored = []
+    for entry in vis:
+        matched, total = Q.evaluate(expr, entry, _score)
+        if matched:
+            scored.append((total, entry))
+    scored.sort(key=lambda p: (-p[0], len(p[1]["name"]), p[1]["name"].lower()))
+    return [e for _s, e in scored[:limit]]
 
 
 QUERIES = [
@@ -105,6 +112,7 @@ QUERIES = [
     "*计划*",                              # 通配符
     "app:",                               # 仅应用（文件库应全不命中）
     "(报告 | 发票) !pdf",                  # 分组布尔
+    "合同 模板 !发票",                      # 多词 AND + NOT
 ]
 
 
@@ -171,24 +179,23 @@ def test_storage():
 
 
 def test_fidelity(entries):
-    """同一语料分别灌入旧 dict 实现与新 SQLite 实现，逐查询比对 key 序列。"""
+    """同一语料分别灌入参考实现（旧算法）与新 SQLite 实现，逐查询比对 key 序列。"""
     tmp = tempfile.mkdtemp(prefix="filedb_fid_")
     db_path = os.path.join(tmp, "f.db")
     db = FD.FileDB(db_path)
     db.upsert_many(entries)
-    old = corpus_to_old(entries)
 
     mismatch = 0
     for kw in QUERIES:
-        want = [e["key"] for e in old.search(kw, limit=60)]
+        want = [e["key"] for e in reference_search(entries, kw, limit=60)]
         got = [e["key"] for e in db.search(kw, limit=60)]
         if want != got:
             mismatch += 1
-            print("  查询 %-22r 旧 %d 条 / 新 %d 条" % (kw, len(want), len(got)))
+            print("  查询 %-22r 参考 %d 条 / 新 %d 条" % (kw, len(want), len(got)))
             head_w = [w.split("/")[-1] for w in want[:5]]
             head_g = [g.split("/")[-1] for g in got[:5]]
-            print("    旧前5:", head_w)
-            print("    新前5:", head_g)
+            print("    参考前5:", head_w)
+            print("    新实现前5:", head_g)
     check("搜索保真 %d/%d 查询一致" % (len(QUERIES) - mismatch, len(QUERIES)),
           mismatch == 0)
     db.close()

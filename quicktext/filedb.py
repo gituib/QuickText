@@ -156,7 +156,9 @@ class FileDB:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=3000")
-            conn.execute("PRAGMA mmap_size=268435456")
+            # mmap 降低上限：RSS 计入的是实际访问页，小 mmap 足够热点页；
+            # 避免风暴期统计口径上 RSS 虚高
+            conn.execute("PRAGMA mmap_size=67108864")
             conn.executescript(_SCHEMA)
             conn.commit()
             self._local.conn = conn
@@ -250,19 +252,25 @@ class FileDB:
 
     def delete_missing(self, keep_keys):
         """删除不在 keep_keys 集合中的条目（重扫收尾清理）。
-        keep_keys 可能很大（50 万），先灌入临时表再 JOIN 删除。"""
+        keep_keys 可能很大（50 万），先灌入临时表再 JOIN 删除。
+        不在 keep 中的条目仅当磁盘上确实不存在时才删除——扫描期间
+        dirwatch 新增的文件不在扫描快照里，不能误删（与旧实现兜底一致）。"""
         with self._write_lock:
             conn = self._conn()
             conn.execute("CREATE TEMP TABLE IF NOT EXISTS _keep (key TEXT PRIMARY KEY)")
             conn.execute("DELETE FROM _keep")
             conn.executemany("INSERT OR IGNORE INTO _keep(key) VALUES (?)",
                              [(k,) for k in keep_keys])
-            cur = conn.execute(
-                "DELETE FROM files WHERE key NOT IN (SELECT key FROM _keep)")
-            removed = cur.rowcount
+            stale = conn.execute(
+                "SELECT key, path FROM files WHERE key NOT IN (SELECT key FROM _keep)"
+            ).fetchall()
+            victims = [k for k, p in stale if not os.path.isfile(p)]
+            if victims:
+                conn.executemany("DELETE FROM files WHERE key=?",
+                                 [(k,) for k in victims])
             conn.execute("DROP TABLE _keep")
             conn.commit()
-            return removed
+            return len(victims)
 
     def clear(self):
         with self._write_lock:
@@ -276,6 +284,19 @@ class FileDB:
             conn = self._conn()
             conn.execute("UPDATE files SET use_count=use_count+1, last_used=? WHERE key=?",
                          (int(time.time()), key.lower()))
+            conn.commit()
+
+    def exists(self, key):
+        row = self._conn().execute("SELECT 1 FROM files WHERE key=? LIMIT 1",
+                                   (key.lower(),)).fetchone()
+        return row is not None
+
+    def update_size_mtime(self, key, size, mtime):
+        """modified 事件：只刷新大小与时间，保留别名/置顶/使用次数。"""
+        with self._write_lock:
+            conn = self._conn()
+            conn.execute("UPDATE files SET size=?, mtime=? WHERE key=?",
+                         (int(size), float(mtime), key.lower()))
             conn.commit()
 
     def set_alias(self, key, alias):
@@ -311,6 +332,10 @@ class FileDB:
     def get(self, key):
         rows = self._fetch(_SELECT + " WHERE key=?", (key.lower(),))
         return rows[0] if rows else None
+
+    def visible_entries(self, limit=5000):
+        return self._fetch(_SELECT + " WHERE hidden=0 ORDER BY pinned DESC, "
+                           "use_count DESC, name LIMIT ?", (limit,))
 
     def hidden_entries(self, limit=1000):
         return self._fetch(_SELECT + " WHERE hidden=1 ORDER BY name LIMIT ?", (limit,))
