@@ -223,6 +223,9 @@ class _LoadThread(QThread):
             self.load_done.emit((files, by_key, scannedAt, roots_saved))
             self.ok = True
         except Exception:
+            # 解析失败也要解除主线程的"加载中"状态，空结果会让 needs_scan
+            # 判定为真并自动触发重扫，相当于放弃旧缓存
+            self.load_done.emit(([], {}, 0, []))
             self.ok = False
 
 
@@ -255,20 +258,18 @@ class FileIndex(QObject):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(SAVE_DELAY)
         self._save_timer.timeout.connect(self._flush)
-        self.load()
+        # 内存优化：启动时不加载 files.json。50 万条索引在内存里约占 700MB，
+        # 而多数会话只输入短语、不用速搜；改为首次用到时后台加载。
+        self._loaded = False
+        self._loading = False
+        self._stopped = False
+        self._pending_scan = False
+        self._load_thread = None
 
     # ---------------------------------------------------------------- io
-    def load(self):
-        data = {}
-        try:
-            with open(self.path, "r", encoding="utf-8-sig") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        self.scannedAt = int(data.get("scannedAt") or 0)
-        self._roots_saved = [str(r) for r in (data.get("roots") or [])]
+    @staticmethod
+    def _parse_entries(data):
+        """把 JSON 清单解析成条目列表；供同步 load 与后台加载线程共用。"""
         files, by_key = [], {}
         for item in data.get("files") or []:
             if not isinstance(item, dict) or not item.get("path"):
@@ -282,13 +283,77 @@ class FileIndex(QObject):
             entry["hidden"] = bool(item.get("hidden", False))
             entry["useCount"] = int(item.get("useCount") or 0)
             entry["lastUsed"] = int(item.get("lastUsed") or 0)
-            self._prepare(entry)
+            FileIndex._prepare(entry)
             files.append(entry)
             by_key[entry["key"]] = entry
+        return files, by_key
+
+    def load(self):
+        data = {}
+        try:
+            with open(self.path, "r", encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        self.scannedAt = int(data.get("scannedAt") or 0)
+        self._roots_saved = [str(r) for r in (data.get("roots") or [])]
+        self.files, self._by_key = self._parse_entries(data)
+        self._loaded = True
+
+    def ensure_loaded(self):
+        """首次用到文件索引时才加载缓存；加载完成后按需触发重扫。
+
+        没有缓存文件时直接进入扫描流程；有缓存则后台线程加载，
+        完成后若索引过期（needs_scan）自动开始重扫。
+        """
+        if self._stopped:
+            return
+        if self._loaded:
+            return
+        if self._loading:
+            return
+        if not os.path.isfile(self.path):
+            self._loaded = True
+            if self.needs_scan():
+                self.start_scan()
+            return
+        self._loading = True
+        self._load_thread = _LoadThread(self.path, self)
+        self._load_thread.load_done.connect(self._on_load_done)
+        self._load_thread.start()
+
+    def _on_load_done(self, payload):
+        files, by_key, scannedAt, roots_saved = payload
         self.files = files
         self._by_key = by_key
+        self.scannedAt = scannedAt
+        self._roots_saved = roots_saved
+        self._loaded = True
+        self._loading = False
+        thread = self._load_thread
+        self._load_thread = None
+        if thread is not None:
+            thread.deleteLater()
+        if self._stopped:
+            return
+        # 通知界面缓存已就绪（速搜窗口开着时会自动刷新一次结果）
+        self.scan_finished.emit(0, 0, len(self.files))
+        if self._pending_scan or self.needs_scan():
+            self._pending_scan = False
+            self.start_scan()
 
-    def _prepare(self, entry):
+    @property
+    def loading(self):
+        return self._loading
+
+    @property
+    def loaded(self):
+        return self._loaded
+
+    @staticmethod
+    def _prepare(entry):
         """预计算匹配字段，避免每次按键都重复算拼音。"""
         stem, _ext = os.path.splitext(entry["name"])
         entry["_name_l"] = entry["name"].lower()
@@ -323,6 +388,8 @@ class FileIndex(QObject):
 
     def save(self):
         """后台写盘：序列化 50 万条要 5 秒，不能阻塞界面。"""
+        if not self._loaded and not self.files:
+            return      # 缓存未加载且无扫描数据，不能拿空列表覆盖旧缓存
         payload = self._payload()
         thread = self._save_thread
         if thread is not None and thread.isRunning():
@@ -358,6 +425,8 @@ class FileIndex(QObject):
         """同步落盘：退出前调用，保证最终快照一定写完整。"""
         if self._save_timer.isActive():
             self._save_timer.stop()
+        if not self._loaded and not self.files:
+            return      # 缓存未加载且无扫描数据，不能拿空列表覆盖旧缓存
         thread = self._save_thread
         if thread is not None and thread.isRunning():
             thread.wait(20000)
@@ -365,12 +434,16 @@ class FileIndex(QObject):
         self._write_sync(self._payload())
 
     def stop(self):
-        """退出前先等后台扫描收尾，再落盘，避免丢失最后一批结果。"""
+        """退出前先等后台加载/扫描收尾，再落盘，避免丢失最后一批结果。"""
+        self._stopped = True
         watcher = self._watcher
         if watcher is not None:
             watcher.stop()
             watcher.wait(1500)
             self._watcher = None
+        thread = self._load_thread
+        if thread is not None and thread.isRunning():
+            thread.wait(20000)
         thread = self._thread
         if thread is not None and thread.isRunning():
             thread.wait(3000)
@@ -398,6 +471,10 @@ class FileIndex(QObject):
         self._watcher.start()
 
     def _on_dir_changes(self, changes):
+        if not self._loaded:
+            # 缓存尚未加载：此时改动会在下次全量扫描时自然纳入，
+            # 往空列表里增量添加再落盘会覆盖掉完整缓存
+            return
         by_key = self._by_key
         dirty = False
         for action, path in changes:
@@ -438,6 +515,8 @@ class FileIndex(QObject):
         self.roots = effective_roots(self._configured_roots, self.include_network)
 
     def needs_scan(self) -> bool:
+        if not self._loaded:
+            return True
         if not self.files or not self.scannedAt:
             return True
         if self._roots_saved != list(self.roots):
@@ -460,6 +539,13 @@ class FileIndex(QObject):
         return batches or [("用户目录", [os.path.expanduser("~")])]
 
     def start_scan(self, roots=None):
+        if self._stopped:
+            return False
+        if self._loading:
+            # 缓存还在后台加载：等加载完成后再扫，避免丢掉旧缓存里的
+            # 置顶、别名与使用次数等用户元数据
+            self._pending_scan = True
+            return False
         if self._scanning:
             return False
         if roots is not None:
@@ -582,6 +668,7 @@ class FileIndex(QObject):
         return score + ranking.smart_weight(entry)
 
     def visible_files(self):
+        self.ensure_loaded()
         return [entry for entry in self.files if not entry["hidden"]]
 
     @staticmethod
@@ -621,6 +708,7 @@ class FileIndex(QObject):
         return [entry for _score, entry in scored[:limit]]
 
     def hidden_files(self):
+        self.ensure_loaded()
         return [entry for entry in self.files if entry["hidden"]]
 
     # ----------------------------------------------------------- mutate
