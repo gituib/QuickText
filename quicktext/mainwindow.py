@@ -190,6 +190,9 @@ class MainWindow(QMainWindow):
         self.lbl_stats = QLabel("")
         self.status.addPermanentWidget(self.lbl_stats)
         self._build_menus()
+        # 侧栏默认隐藏（设置项 groupSidebar）：状态在菜单建好后再同步一次
+        self.set_groups_visible(bool(self.store.settings.get("groupSidebar", False)),
+                                persist=False)
 
     # ------------------------------------------------------------ 图标导航条
     def _build_rail(self):
@@ -232,6 +235,15 @@ class MainWindow(QMainWindow):
 
         lay.addStretch(1)
 
+        # 分组侧栏的开关：收起时不占宽度，需要时才从导航条展开
+        self.nav_groups = self._rail_item("panel_left", "分组", p["rail_text"], checkable=True)
+        self.nav_groups.setProperty("toggle", "true")
+        self._group_visible = bool(self.store.settings.get("groupSidebar", False))
+        self.nav_groups.setChecked(self._group_visible)
+        self.nav_groups.clicked.connect(
+            lambda checked=False: self.set_groups_visible(bool(checked)))
+        lay.addWidget(self.nav_groups, 0, Qt.AlignHCenter)
+
         line = QFrame()
         line.setObjectName("railSep")
         line.setFixedSize(28, 1)
@@ -248,7 +260,6 @@ class MainWindow(QMainWindow):
         self.nav_settings.clicked.connect(lambda: self.settingsRequested.emit())
         lay.addWidget(self.nav_settings, 0, Qt.AlignHCenter)
         return rail
-
     def _rail_item(self, icon_name, text, color, checkable=False):
         btn = QToolButton()
         btn.setObjectName("railItem")
@@ -267,17 +278,54 @@ class MainWindow(QMainWindow):
     def _restyle_rail(self):
         p = theme.palette(self._theme_index)
         for btn in (self.nav_library, self.nav_launcher, self.nav_panel,
-                    self.nav_pause, self.nav_settings):
+                    self.nav_groups, self.nav_pause, self.nav_settings):
             name = btn.property("railIcon")
             active = btn.isChecked()
             color = p["rail_active_text"] if active else p["rail_text"]
             btn.setIcon(QIcon(theme.icon(name, color, 20)))
 
     # ------------------------------------------------------------ 分组侧栏
+    def groups_visible(self):
+        return bool(getattr(self, "_group_visible", False))
+
+    def set_groups_visible(self, visible, persist=True):
+        """展开/收起分组侧栏。收起后侧栏宽度归零，列表区域整体左移。"""
+        visible = bool(visible)
+        if hasattr(self, "sidebar"):
+            self.sidebar.setVisible(visible)
+        self._group_visible = visible
+        if hasattr(self, "nav_groups"):
+            self.nav_groups.blockSignals(True)
+            self.nav_groups.setChecked(visible)
+            self.nav_groups.blockSignals(False)
+            self.nav_groups.setToolTip(
+                "收起分组侧栏" if visible else "展开分组侧栏，按分组筛选短语")
+            self._restyle_rail()
+        if persist and hasattr(self, "store"):
+            self.store.settings["groupSidebar"] = visible
+            try:
+                self.store.save()
+            except Exception:
+                pass
+        if not visible:
+            # 收起时不能残留分组筛选，否则列表被看不到的条件过滤
+            if self._current_group() is not None and hasattr(self, "group_list"):
+                self.group_list.blockSignals(True)
+                if self.group_list.count():
+                    self.group_list.setCurrentRow(0)
+                self.group_list.blockSignals(False)
+            self.refresh()
+        act = getattr(self, "act_groups", None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(visible)
+            act.blockSignals(False)
+
     def _build_sidebar(self):
         side = QWidget()
         side.setObjectName("sidebar")
-        side.setFixedWidth(208)
+        side.setFixedWidth(theme.metrics()["sidebar_w"])
+        self.sidebar = side
         lay = QVBoxLayout(side)
         lay.setContentsMargins(12, 16, 12, 12)
         lay.setSpacing(4)
@@ -610,6 +658,13 @@ class MainWindow(QMainWindow):
             checkable=True,
             checked=bool(self.store.settings.get("showFloatingPanel", False)))
         m_view.addAction(self.act_panel)
+        self.act_groups = _action(
+            self, "分组侧栏(&G)",
+            lambda checked=False: self.set_groups_visible(bool(checked)),
+            checkable=True,
+            checked=bool(self.store.settings.get("groupSidebar", False)))
+        self.act_groups.setShortcut(QKeySequence("Ctrl+G"))
+        m_view.addAction(self.act_groups)
         m_view.addAction(_action(self, "速搜（应用与文件）",
                                  lambda: self.launcherRequested.emit()))
         m_view.addAction(_action(self, "聚焦搜索", lambda: self.search.setFocus(), "Ctrl+F"))
@@ -664,7 +719,8 @@ class MainWindow(QMainWindow):
     def refresh(self):
         keyword = self.search.text() if hasattr(self, "search") else ""
         self._sync_group_filter()
-        group = self._current_group()
+        # 侧栏收起时忽略残留的分组选择，始终显示全部短语
+        group = self._current_group() if self.groups_visible() else None
         items = self.store.search(keyword, group)
         enabled_filter = getattr(self, "_enabled_filter", None)
         if enabled_filter is not None:

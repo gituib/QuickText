@@ -33,6 +33,7 @@ METRICS = {
     "radius_lg": 10,
     "radius_xl": 12,
     "rail_w": 76,      # 容纳 12px 四字导航项，留出左右余量避免换行
+    "sidebar_w": 208,  # 分组侧栏展开宽度，收起时宽度归零
     "rail_item": 44,
     "topbar_h": 60,
     "row_h": 46,
@@ -78,6 +79,8 @@ _PATHS = {
     "check": "<path d='M5 12.6l4.2 4.1L19 6.9'/>",
     "chevron_down": "<path d='M6 9.5l6 6 6-6'/>",
     "chevron_right": "<path d='M9.5 6l6 6-6 6'/>",
+    "panel_left": "<rect x='3' y='4.5' width='18' height='15' rx='3'/>"
+                  "<path d='M9.5 4.5v15'/>",
     "grip": "<circle cx='9' cy='7' r='1.25'/><circle cx='15' cy='7' r='1.25'/>"
             "<circle cx='9' cy='12' r='1.25'/><circle cx='15' cy='12' r='1.25'/>"
             "<circle cx='9' cy='17' r='1.25'/><circle cx='15' cy='17' r='1.25'/>",
@@ -474,6 +477,8 @@ QToolButton#railItem {{ background: transparent; border: none; border-radius: 10
     padding: 4px 0 3px 0; color: {c['rail_text']}; font-size: 12px; }}
 QToolButton#railItem:hover {{ background: {c['rail_hover']}; color: {c['rail_text_hover']}; }}
 QToolButton#railItem:checked {{ background: {c['rail_active']}; color: {c['rail_active_text']}; }}
+QToolButton#railItem[toggle="true"]:checked {{ background: {c['rail_hover']};
+    color: {c['rail_active_text']}; }}
 QToolButton#railItem:focus {{ border: 1px solid {c['rail_active_text']}; }}
 QToolButton#railItem::menu-indicator {{ image: none; width: 0; }}
 QFrame#railSep {{ background: rgba(255,255,255,0.10); border: none; }}

@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     "groupOrder": [],          # 手动调整的分组顺序，未列出的分组按名称排在后面
     "extraGroups": [],         # 已创建但还没有短语的空分组
     "hidePhraseText": True,    # 短语正文在界面上遮挡显示（表格/选择器/悬浮面板）
+    "groupSidebar": False,     # 分组侧栏默认收起，按需在导航条展开
 }
 
 MAX_GROUP_LEN = 24

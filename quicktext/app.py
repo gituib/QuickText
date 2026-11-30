@@ -374,8 +374,9 @@ class AppController(QObject):
         if self.app_index.needs_scan():
             # 后台重扫，本次仍用已有缓存，避免开窗卡顿
             self.app_index.start_scan(include_noise)
-        if self.file_index.needs_scan():
-            self.file_index.start_scan()
+        # 文件索引懒加载：首次打开速搜才后台读缓存/建索引，
+        # 平时只用短语输入的会话不再常驻数百 MB 索引内存
+        self.file_index.ensure_loaded()
         dialog = LauncherDialog(self.app_index, self.file_index, self.theme_index,
                                 store=self.store)
         dialog.finished.connect(self._on_launcher_closed)
@@ -694,6 +695,11 @@ class AppController(QObject):
             self.window.apply_theme()
             self._restyle_open_dialogs()
         self.tray_menu.setStyleSheet(theme.build_stylesheet(self.theme_index, "dialog"))
+        # 分组侧栏的显隐也可能在设置里改过，与主题变化无关，需每次回到设置后同步
+        if hasattr(self.window, "set_groups_visible"):
+            wanted = bool(self.store.settings.get("groupSidebar", False))
+            if wanted != self.window.groups_visible():
+                self.window.set_groups_visible(wanted, persist=False)
         if self._floating is not None:
             self._floating.set_theme(self.theme_index)
             self._floating.apply_settings()

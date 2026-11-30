@@ -146,6 +146,13 @@ class SettingsDialog(QDialog):
         page.box = box
         return page
 
+    def _divider(self):
+        line = QFrame()
+        line.setObjectName("hairline")
+        line.setFrameShape(QFrame.HLine)
+        line.setFixedHeight(1)
+        return line
+
     def _group(self, box, text):
         if text:
             lbl = QLabel(text)
@@ -199,6 +206,17 @@ class SettingsDialog(QDialog):
         ui_theme = int(self.settings.get("uiTheme", 1))
         self.cmb_theme.setCurrentIndex(min(2, max(0, ui_theme)))
         self._row(box, "主题", self.cmb_theme, "三套主题只换配色与文字，结构一致。")
+
+        self.chk_groups = QCheckBox("")
+        self.chk_groups.setChecked(bool(self.settings.get("groupSidebar", False)))
+        self._row(box, "显示分组侧栏", self.chk_groups,
+                  "默认收起：主窗口左侧不再常驻分组列表。"
+                  "点导航条「分组」、按 Ctrl+G 或使用「查看 → 分组侧栏」可随时展开。",
+                  last=True)
+        box.addSpacing(18)
+        box.addWidget(self._divider())
+        box.addSpacing(14)
+        self._group(box, "输 入")
 
         self.cmb_input = QComboBox()
         self.cmb_input.addItems(["逐字输入", "剪贴板粘贴", "自动（长文本用粘贴）"])
@@ -449,5 +467,6 @@ class SettingsDialog(QDialog):
         self.settings["startWithWindows"] = self.chk_startup.isChecked()
         self.settings["startMinimized"] = self.chk_tray.isChecked()
         self.settings["uiTheme"] = self.cmb_theme.currentIndex()
+        self.settings["groupSidebar"] = self.chk_groups.isChecked()
         self.settings["inputMode"] = self.cmb_input.currentIndex()
         self.accept()
