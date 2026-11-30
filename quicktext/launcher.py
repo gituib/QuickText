@@ -153,6 +153,26 @@ class _SearchHistory:
             self._store.schedule_save()
 
 
+_orphan_workers = []   # 关窗时仍在跑的搜索线程临时收容，跑完自动清理
+
+
+def _adopt_orphan(worker):
+    """QThread 析构时若线程仍在运行会触发 qFatal 直接终止整个进程。
+
+    关窗后线程若还没结束，把它从对话框（父对象）摘出来挂到模块级列表，
+    由 finished 信号负责回收，绝不带着运行中的线程被销毁。
+    """
+    worker.setParent(None)
+    _orphan_workers.append(worker)
+
+    def _cleanup():
+        if worker in _orphan_workers:
+            _orphan_workers.remove(worker)
+        worker.deleteLater()
+
+    worker.finished.connect(_cleanup)
+
+
 class _SearchWorker(QThread):
     """在后台线程执行搜索，避免大索引时按键卡顿。"""
 
@@ -779,6 +799,13 @@ class LauncherDialog(QDialog):
         self._debounce.stop()
         self._reload_pending = False
         self._generation += 1   # 丢弃尚未返回的搜索结果
+        # 搜索线程还在跑时必须先脱离父子关系：
+        # 否则对话框 deleteLater 会析构运行中的 QThread → qFatal 直接杀掉整个进程
+        # （表现为反复召唤/关闭速搜后软件无声退出、托盘图标消失）
+        worker = self._worker
+        if worker is not None and self._worker_running:
+            _adopt_orphan(worker)
+            self._worker = None
         if self._store is not None:
             geom = self.geometry()
             self._store.settings["launcherGeometry"] = [
