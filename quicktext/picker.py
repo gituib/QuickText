@@ -1,8 +1,9 @@
 """选择器：在文本光标旁弹出，按一行直接输入。"""
-from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtGui import QFontMetrics, QGuiApplication
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QVBoxLayout)
+                               QListWidget, QListWidgetItem, QStyle,
+                               QStyledItemDelegate, QVBoxLayout)
 
 from . import theme, winapi as W
 from .store import mask_text
@@ -24,6 +25,101 @@ def _palette(index: int) -> dict:
     except Exception:
         pass
     return dict(_FALLBACK_PALETTE)
+
+
+class _PickerDelegate(QStyledItemDelegate):
+    """两行条目：主行「名称」+ 行尾快捷键，副行「正文预览」+ 分组标签。
+
+    名称缺失时主行直接显示正文（替代原先把名称/分组/正文/快捷键拼成一行纯文本的做法）。
+    """
+
+    def __init__(self, parent, palette: dict):
+        super().__init__(parent)
+        self.c = palette
+
+    def sizeHint(self, option, index):
+        return index.data(Qt.SizeHintRole) or QSize(0, 46)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = option.rect.adjusted(2, 1, -2, -1)
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+        if selected or hovered:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(self.c["selected"] if selected else self.c["row_hover"]))
+            painter.drawRoundedRect(rect, 8, 8)
+        if selected:
+            painter.setBrush(QColor(self.c["primary"]))
+            painter.drawRoundedRect(QRect(rect.left(), rect.top() + 9, 3,
+                                          rect.height() - 18), 2, 2)
+
+        title = index.data(Qt.UserRole + 1) or ""
+        preview = index.data(Qt.UserRole + 2) or ""
+        hotkey = index.data(Qt.UserRole + 3) or ""
+        group = index.data(Qt.UserRole + 4) or ""
+        has_name = bool(index.data(Qt.UserRole + 5))
+
+        left = rect.left() + 12
+        right = rect.right() - 10
+        # 行尾快捷键：小号等宽感徽标，不参与省略计算
+        hk_w = 0
+        if hotkey:
+            f = QFont(option.font)
+            f.setPixelSize(11)
+            f.setBold(True)
+            fm_hk = QFontMetrics(f)
+            hk_w = fm_hk.horizontalAdvance(hotkey) + 16
+            key_rect = QRect(right - hk_w + 4, rect.center().y() - 10, hk_w - 8, 20)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(self.c["keycap_bg"]))
+            painter.drawRoundedRect(key_rect, 5, 5)
+            painter.setPen(QColor(self.c["keycap_text"]))
+            painter.setFont(f)
+            painter.drawText(key_rect, Qt.AlignCenter, hotkey)
+
+        avail = max(60, right - left - hk_w - 8)
+        title_font = QFont(option.font)
+        title_font.setPixelSize(13)
+        title_font.setBold(has_name)
+        fm = QFontMetrics(title_font)
+        title_color = self.c["selected_text"] if selected else self.c["text"]
+        if has_name:
+            painter.setFont(title_font)
+            painter.setPen(QColor(title_color))
+            painter.drawText(QRect(left, rect.top() + 6, avail, 19), Qt.AlignLeft | Qt.AlignVCenter,
+                             fm.elidedText(title, Qt.ElideRight, avail))
+            sub_font = QFont(option.font)
+            sub_font.setPixelSize(11)
+            painter.setFont(sub_font)
+            sub_color = self.c["selected_text"] if selected else self.c["muted_text"]
+            x = left
+            sub_w = avail
+            if group:
+                gfm = QFontMetrics(sub_font)
+                g_w = min(avail // 2, gfm.horizontalAdvance(group) + 12)
+                g_rect = QRect(left, rect.bottom() - 24, g_w, 16)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(self.c["tag_bg"]))
+                painter.drawRoundedRect(g_rect, 4, 4)
+                painter.setPen(QColor(self.c["tag_text"]))
+                painter.drawText(g_rect.adjusted(5, 0, -4, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                                 gfm.elidedText(group, Qt.ElideRight, g_w - 9))
+                x = left + g_w + 7
+                sub_w = avail - g_w - 7
+            if preview:
+                painter.setPen(QColor(sub_color))
+                painter.drawText(QRect(x, rect.bottom() - 24, max(20, sub_w), 16),
+                                 Qt.AlignLeft | Qt.AlignVCenter,
+                                 fm.elidedText(preview, Qt.ElideRight, max(20, sub_w)))
+        else:
+            painter.setFont(title_font)
+            painter.setPen(QColor(title_color))
+            painter.drawText(QRect(left, rect.top(), avail, rect.height()),
+                             Qt.AlignLeft | Qt.AlignVCenter,
+                             fm.elidedText(title, Qt.ElideRight, avail))
+        painter.restore()
 
 
 class PickerDialog(QDialog):
@@ -89,6 +185,8 @@ class PickerDialog(QDialog):
         self.list = QListWidget()
         self.list.setObjectName("pickerList")
         self.list.setIconSize(QSize(0, 0))
+        self.list.setMouseTracking(True)
+        self.list.setItemDelegate(_PickerDelegate(self.list, _palette(self._theme_index)))
         self.list.itemActivated.connect(self._on_item)
         self.list.itemClicked.connect(self._on_item)
         layout.addWidget(self.list, 1)
@@ -105,45 +203,33 @@ class PickerDialog(QDialog):
             items.sort(key=lambda p: -int(p.get("lastUsed") or 0))
         hide_text = bool(self.store.settings.get("hidePhraseText", True))
         self.list.clear()
-        # 行宽预算：优先给快捷键留出空间，主体文本按剩余宽度省略，避免出现“Ctrl+Al…”
-        fm = QFontMetrics(self.list.font())
-        vw = self.list.viewport().width()
-        if vw < 120:  # 尚未布局完成时用窗口宽度估算
-            vw = self.width() - 56
-        total_w = max(180, vw - 28)
+        self._hide_text = hide_text
         for phrase in items:
             if hide_text:
                 text = mask_text(phrase["text"])
             else:
                 text = phrase["text"].replace("\r\n", " / ").replace("\n", " / ")
-            label = phrase["name"] or text
-            if phrase["name"]:
-                label = "%s    %s" % (phrase["name"], text)
-            group = phrase.get("group") or ""
-            if group:
-                label = "%s   ·   %s" % (group, label)
-            hotkey = self.hotkey_text(phrase)
-            if hotkey:
-                hk_w = fm.horizontalAdvance(hotkey) + 16
-                label = "%s    %s" % (fm.elidedText(label, Qt.ElideRight, max(80, total_w - hk_w)),
-                                      hotkey)
-            else:
-                label = fm.elidedText(label, Qt.ElideRight, total_w)
-            item = QListWidgetItem(label)
+            item = QListWidgetItem()
             item.setData(Qt.UserRole, phrase["id"])
+            # 自绘所需数据：主行名称、副行预览、行尾快捷键、分组标签
+            item.setData(Qt.UserRole + 1, phrase["name"] or text)
+            item.setData(Qt.UserRole + 2, text if phrase["name"] else "")
+            item.setData(Qt.UserRole + 3, self.hotkey_text(phrase))
+            item.setData(Qt.UserRole + 4, phrase.get("group") or "")
+            item.setData(Qt.UserRole + 5, bool(phrase["name"]))
             item.setToolTip("内容已隐藏" if hide_text else phrase["text"])
-            item.setSizeHint(QSize(0, 40))
+            item.setSizeHint(QSize(0, 46 if phrase["name"] else 40))
             self.list.addItem(item)
-        if self.list.count():
-            self.list.setCurrentRow(0)
-        else:
-            # 无匹配：插入一条不可选提示
-            item = QListWidgetItem("没有匹配的短语")
-            item.setFlags(Qt.NoItemFlags)
-            item.setTextAlignment(Qt.AlignCenter)
-            item.setSizeHint(QSize(0, 40))
-            self.list.addItem(item)
+        self.list.setCurrentRow(0) if self.list.count() else self.list.addItem(
+            self._empty_item("没有匹配的短语"))
         self.list.setFocus()
+
+    def _empty_item(self, text):
+        item = QListWidgetItem(text)
+        item.setFlags(Qt.NoItemFlags)
+        item.setTextAlignment(Qt.AlignCenter)
+        item.setSizeHint(QSize(0, 48))
+        return item
 
     @staticmethod
     def hotkey_text(phrase):
