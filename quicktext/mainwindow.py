@@ -254,7 +254,8 @@ class MainWindow(QMainWindow):
         btn.setObjectName("railItem")
         btn.setCheckable(checkable)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setFixedSize(52, 52)
+        # 60px 宽：12px 四字（“悬浮面板”48px）两侧各留 6px，避免贴边换行
+        btn.setFixedSize(60, 52)
         btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         btn.setIcon(QIcon(theme.icon(icon_name, color, 20)))
         btn.setIconSize(QSize(20, 20))

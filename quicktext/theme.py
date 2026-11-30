@@ -32,7 +32,7 @@ METRICS = {
     "radius_md": 8,
     "radius_lg": 10,
     "radius_xl": 12,
-    "rail_w": 68,
+    "rail_w": 76,      # 容纳 12px 四字导航项，留出左右余量避免换行
     "rail_item": 44,
     "topbar_h": 60,
     "row_h": 46,
@@ -226,7 +226,8 @@ LIGHT = {
     "hover_tint": "#F1F8F7",
     "sidebar": "#FFFFFF",
     "rail": "#0E2C2B",
-    "rail_text": "#9CBBB6",
+    "rail_text": "#C9DEDA",
+    "rail_text_hover": "#FFFFFF",
     "rail_hover": "rgba(255,255,255,0.10)",
     "rail_active": "#0E8C82",
     "rail_active_text": "#FFFFFF",
@@ -234,7 +235,7 @@ LIGHT = {
     "nav_hover": "#EDF5F4",
     "nav_active": "#E4F4F2",
     "nav_active_text": "#0A4B45",
-    "nav_section": "#6E8488",
+    "nav_section": "#5C7377",
     "brand_mark_bg": "#0E8C82",
     "brand_mark_text": "#FFFFFF",
     "chip_bg": "#EAF6F4",
@@ -293,7 +294,8 @@ PAPER.update({
     "hover_tint": "#F6F2E9",
     "sidebar": "#FFFDF8",
     "rail": "#24221E",
-    "rail_text": "#B0A896",
+    "rail_text": "#C8BFAE",
+    "rail_text_hover": "#FFF9F3",
     "rail_hover": "rgba(255,255,255,0.10)",
     "rail_active": "#B4462A",
     "rail_active_text": "#FFF9F3",
@@ -301,7 +303,7 @@ PAPER.update({
     "nav_hover": "#F4EFE4",
     "nav_active": "#EAE4D5",
     "nav_active_text": "#211F1B",
-    "nav_section": "#80766A",
+    "nav_section": "#6E6459",
     "brand_mark_bg": "#B4462A",
     "brand_mark_text": "#FFF9F3",
     "chip_bg": "#F0EADE",
@@ -365,7 +367,8 @@ DARK = {
     "hover_tint": "#17242E",
     "sidebar": "#121C24",
     "rail": "#080D11",
-    "rail_text": "#8FA3AD",
+    "rail_text": "#B7C9D2",
+    "rail_text_hover": "#E8F0F2",
     "rail_hover": "rgba(255,255,255,0.08)",
     "rail_active": "#2DD4BF",
     "rail_active_text": "#04211F",
@@ -465,11 +468,12 @@ QToolTip {{ background: {c['surface']}; color: {c['text']}; border: 1px solid {c
 QWidget#rail {{ background: {c['rail']}; border: none; }}
 QLabel#railMark {{ background: {c['primary']}; color: {c['on_primary']};
     border-radius: 11px; font-size: 15px; font-weight: 700; }}
+/* 10px 中文在深色底上笔画必然粘连发虚：汉字字形需 ≥12px 才能让横竖落在完整像素格上。
+   这里提到 12px，同时把文字色提到接近纯白，靠对比度而非字重来保证可读。 */
 QToolButton#railItem {{ background: transparent; border: none; border-radius: 10px;
-    padding: 3px 0 0 0; color: {c['rail_text']}; font-size: 10px; }}
-QToolButton#railItem:hover {{ background: {c['rail_hover']}; color: #FFFFFF; }}
+    padding: 4px 0 3px 0; color: {c['rail_text']}; font-size: 12px; }}
+QToolButton#railItem:hover {{ background: {c['rail_hover']}; color: {c['rail_text_hover']}; }}
 QToolButton#railItem:checked {{ background: {c['rail_active']}; color: {c['rail_active_text']}; }}
-QToolButton#railItem:focus {{ border: 1px solid {c['rail_active_text']}; }}
 QToolButton#railItem:focus {{ border: 1px solid {c['rail_active_text']}; }}
 QToolButton#railItem::menu-indicator {{ image: none; width: 0; }}
 QFrame#railSep {{ background: rgba(255,255,255,0.10); border: none; }}
