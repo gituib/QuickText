@@ -1,0 +1,22 @@
+{
+  "impl": "json",
+  "parse": {
+    "seconds": 7.09,
+    "rss_delta_mb": 1162.2
+  },
+  "entries": 493355,
+  "resident_after_load_mb": 1216.9,
+  "payload_build_seconds": 0.43,
+  "full_dump": {
+    "seconds": 3.41,
+    "bytes": 235484400
+  },
+  "search_ms": {
+    "empty": 177.1,
+    "english": 602.0,
+    "pinyin": 275.8,
+    "boolean": 260.8
+  },
+  "churn_10x_payload_seconds": 5.526,
+  "resident_final_mb": 1375.9
+}
