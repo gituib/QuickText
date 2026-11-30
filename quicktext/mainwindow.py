@@ -302,8 +302,8 @@ class MainWindow(QMainWindow):
         self.nav_library.clicked.connect(self._on_nav_library)
         lay.addWidget(self.nav_library)
 
-        self.nav_launcher = self._nav_button("应用速启")
-        self.nav_launcher.setToolTip("打开应用速启搜索栏")
+        self.nav_launcher = self._nav_button("速搜")
+        self.nav_launcher.setToolTip("一个搜索框同时找应用与文件")
         self.nav_launcher.clicked.connect(lambda: self.launcherRequested.emit())
         lay.addWidget(self.nav_launcher)
 
@@ -450,6 +450,8 @@ class MainWindow(QMainWindow):
             checkable=True,
             checked=bool(self.store.settings.get("showFloatingPanel", False)))
         m_view.addAction(self.act_panel)
+        m_view.addAction(_action(self, "速搜（应用与文件）",
+                                 lambda: self.launcherRequested.emit()))
         m_view.addAction(_action(self, "聚焦搜索", lambda: self.search.setFocus(), "Ctrl+F"))
 
         # 顶部“更多”菜单复用同一组动作，菜单栏本身隐藏以保持界面干净

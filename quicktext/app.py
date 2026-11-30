@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QInputDialog, QMenu, Q
 
 from . import inputsim, theme, tokens, winapi as W
 from .appindex import AppIndex
+from .fileindex import FileIndex
 from .floating import FloatingPanel
 from .launcher import LauncherDialog
 from .mainwindow import MainWindow
@@ -66,6 +67,9 @@ class AppController(QObject):
         if not icon.isNull():
             self.window.setWindowIcon(icon)
         self.app_index = AppIndex()
+        self.file_index = FileIndex(
+            roots=self.store.settings.get("fileSearchRoots"),
+            include_network=bool(self.store.settings.get("fileSearchNetwork", False)))
 
         self._build_tray(icon)
         self._build_ipc()
@@ -118,7 +122,7 @@ class AppController(QObject):
         act_panel.setChecked(bool(self.store.settings.get("showFloatingPanel", False)))
         act_panel.triggered.connect(self.toggle_panel)
         menu.addAction(act_panel)
-        act_launcher = QAction("应用速启", menu)
+        act_launcher = QAction("速搜（应用与文件）", menu)
         act_launcher.triggered.connect(self.toggle_launcher)
         menu.addAction(act_launcher)
         act_pause = QAction("暂停快捷键", menu, checkable=True)
@@ -177,6 +181,8 @@ class AppController(QObject):
         w.phrasesMoveRequested.connect(self.move_phrases_to_group)
         w.privacyChanged.connect(self._on_privacy_changed)
         self.app_index.scan_finished.connect(self._on_scan_finished)
+        self.file_index.scan_finished.connect(self._on_file_scan_finished)
+        self.file_index.start_watch()
 
     def _on_privacy_changed(self, _hidden):
         """主窗口切换遮挡时，已创建的悬浮面板需要重绘正文。"""
@@ -209,6 +215,7 @@ class AppController(QObject):
         self.unregister_all()
         self.store.flush()
         self.app_index.stop()
+        self.file_index.stop()
         if getattr(self, "_ipc", None) is not None:
             self._ipc.close()
         self.tray.hide()
@@ -242,7 +249,7 @@ class AppController(QObject):
             failed.append(("显示/隐藏主窗口", int(s.get("showMods", 0)), int(s.get("showVk", 0))))
         if not self._register(HK_LAUNCHER, int(s.get("launcherMods", 0)),
                               int(s.get("launcherVk", 0))):
-            failed.append(("应用速启", int(s.get("launcherMods", 0)),
+            failed.append(("速搜", int(s.get("launcherMods", 0)),
                            int(s.get("launcherVk", 0))))
         self._phrase_ids = {}
         for i, phrase in enumerate(self.store.phrases):
@@ -355,7 +362,7 @@ class AppController(QObject):
             "应用索引已更新：新增 %d、移除 %d，共 %d 个" % (added, removed, total), 6000)
 
     def toggle_launcher(self):
-        """唤起/关闭应用速启；首次打开时把焦点还给唤起前的窗口。"""
+        """唤起/关闭统一搜索；首次打开时后台建索引，不阻塞开窗。"""
         if self.paused:
             return
         if self._launcher is not None:
@@ -367,7 +374,10 @@ class AppController(QObject):
         if self.app_index.needs_scan():
             # 后台重扫，本次仍用已有缓存，避免开窗卡顿
             self.app_index.start_scan(include_noise)
-        dialog = LauncherDialog(self.app_index, self.theme_index)
+        if self.file_index.needs_scan():
+            self.file_index.start_scan()
+        dialog = LauncherDialog(self.app_index, self.file_index, self.theme_index,
+                                store=self.store)
         dialog.finished.connect(self._on_launcher_closed)
         self._launcher = dialog
         dialog.show_launcher()
@@ -375,13 +385,20 @@ class AppController(QObject):
     def _on_launcher_closed(self, _result):
         dialog = self._launcher
         self._launcher = None
-        launched = bool(dialog is not None and dialog.launched_app)
+        launched = bool(dialog is not None and dialog.launched_item)
         restore = bool(dialog is not None and dialog.restore_focus)
         if dialog is not None:
             dialog.deleteLater()
         hwnd = getattr(self, "_target_hwnd", 0)
         if not launched and restore and hwnd:
             QTimer.singleShot(40, lambda: inputsim.restore_window(hwnd))
+
+    def _on_file_scan_finished(self, added, removed, total):
+        self.window.status.showMessage(
+            "文件索引已更新：新增 %d、移除 %d，共 %d 个" % (added, removed, total), 6000)
+        dialog = self._launcher
+        if dialog is not None and dialog.isVisible():
+            dialog.reload()
 
     def _foreign_foreground(self):
         try:
@@ -618,7 +635,10 @@ class AppController(QObject):
     # ------------------------------------------------------------ settings
     def open_settings(self):
         old_noise = bool(self.store.settings.get("launcherIncludeNoise", False))
-        dialog = SettingsDialog(self.store, self.theme_index, self.window, self.app_index)
+        old_roots = list(self.store.settings.get("fileSearchRoots") or [])
+        old_network = bool(self.store.settings.get("fileSearchNetwork", False))
+        dialog = SettingsDialog(self.store, self.theme_index, self.window,
+                                self.app_index, self.file_index)
         if self._exec_modal(dialog) != SettingsDialog.Accepted:
             return
         self.store.settings.update(dialog.settings)
@@ -630,6 +650,12 @@ class AppController(QObject):
         self.app_index.set_include_noise(include_noise)
         if include_noise != old_noise:
             self.app_index.rebuild()
+        new_roots = list(self.store.settings.get("fileSearchRoots") or [])
+        new_network = bool(self.store.settings.get("fileSearchNetwork", False))
+        if new_roots != old_roots or new_network != old_network:
+            self.file_index.set_roots(new_roots, include_network=new_network)
+            self.file_index.rebuild()
+            self.file_index.start_watch()
         self.apply_start_with_windows()
         self._report_hotkey_failures()
         self.refresh_theme()
@@ -685,6 +711,8 @@ class AppController(QObject):
                 widget.setStyleSheet(dialog_qss + picker_qss)
             elif isinstance(widget, PickerDialog):
                 widget.setStyleSheet(dialog_qss + picker_qss + theme.card_stylesheet(idx))
+            elif isinstance(widget, LauncherDialog):
+                widget.setStyleSheet(theme.build_stylesheet(idx, "launcher"))
 
     # --------------------------------------------------------------- panel
     def toggle_panel(self, checked=None):

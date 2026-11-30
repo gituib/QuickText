@@ -13,7 +13,7 @@ MAX_TEXT = 100000
 # 全局命令热键（存于 store.settings），与短语热键互斥
 _GLOBAL_HOTKEYS = (("pickerMods", "pickerVk", "打开选择器"),
                    ("showMods", "showVk", "显示/隐藏主窗口"),
-                   ("launcherMods", "launcherVk", "打开应用速启"))
+                   ("launcherMods", "launcherVk", "打开速搜"))
 
 # palette 不可用时的兜底配色（浅色·湖青）
 _FALLBACK_PALETTE = {

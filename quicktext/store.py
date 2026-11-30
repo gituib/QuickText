@@ -39,8 +39,13 @@ DEFAULT_SETTINGS = {
     "pickerRecentFirst": True,
     "pickerVk": 0x52,          # Ctrl+R 打开选择器
     "launcherMods": MOD_CONTROL | MOD_ALT,
-    "launcherVk": 0x20,        # Ctrl+Alt+Space 打开应用速启
+    "launcherVk": 0x20,        # Ctrl+Alt+Space 打开速搜（应用与文件）
     "launcherIncludeNoise": False,
+    "launcherHistory": [],     # 速搜历史：关键词与打开过的条目，随主数据加密保存
+    "launcherGeometry": [],    # 速搜窗口的位置与尺寸 [x, y, w, h]
+    "launcherFilter": "all",   # 速搜上次使用的类型筛选
+    "fileSearchRoots": [],     # 速搜的文件搜索目录，空列表表示扫描全部本地固定盘
+    "fileSearchNetwork": False,  # 是否把映射的网络盘纳入全盘索引
     "showFloatingPanel": False,
     "showMods": 0,
     "showVk": 0,               # 未设置则使用托盘菜单

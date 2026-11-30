@@ -2,6 +2,7 @@
 from functools import lru_cache
 
 from .pinyin_data import INITIALS
+from .pinyin_full_data import FULL_PINYIN
 
 _CHAR_TO_LETTER = {}
 for _letter, _chars in INITIALS.items():
@@ -19,6 +20,21 @@ def initials(text: str) -> str:
         letter = _CHAR_TO_LETTER.get(ch)
         if letter:
             out.append(letter)
+        elif ch.isascii() and ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+@lru_cache(maxsize=8192)
+def full(text: str) -> str:
+    """把文本转成全拼串；英文数字原样保留，其他字符忽略。"""
+    if not text:
+        return ""
+    out = []
+    for ch in text:
+        py = FULL_PINYIN.get(ch)
+        if py:
+            out.append(py)
         elif ch.isascii() and ch.isalnum():
             out.append(ch.lower())
     return "".join(out)

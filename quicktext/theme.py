@@ -722,7 +722,7 @@ QLabel#settingsLabel {{ color: {c['text_soft']}; font-weight: 700; font-size: 12
 """
 
 
-# ---------------------------------------------------------------- 应用速启
+# ---------------------------------------------------------------- 速搜（应用与文件）
 def _launcher_qss(c):
     check = _check(c)
     search = _search(c, 16)
@@ -740,14 +740,19 @@ QLineEdit#launcherSearch:focus {{ border: 2px solid {c['primary']};
     padding: 5px 13px 5px 43px; }}
 QListWidget#launcherList {{ background: transparent; color: {c['text']};
     border: none; outline: none; padding: 2px; }}
-QListWidget#launcherList::item {{ padding: 4px 10px; border-radius: 9px; }}
-QListWidget#launcherList::item:hover:!selected {{ background: {c['row_hover']}; }}
-QListWidget#launcherList::item:selected {{ background: {c['selected']};
-    color: {c['selected_text']}; }}
+QListWidget#launcherList::item {{ border: none; }}
 QLabel#launcherError {{ color: {c['danger']}; font-size: 12px; background: transparent; }}
+QLabel#sectionLabel {{ color: {c['text_soft']}; font-size: 13px; font-weight: 700;
+    background: transparent; }}
 QLabel#hint {{ color: {c['muted_text']}; font-size: 12px; background: transparent; }}
 QPushButton#launcherHidden {{ color: {c['primary']}; background: transparent; border: none;
     padding: 2px 6px; font-size: 12px; font-weight: 600; }}
+QPushButton#launcherFilter {{ border: 1px solid {c['border']}; border-radius: 10px;
+    padding: 3px 12px; font-size: 12px; background: {c['surface_alt']};
+    color: {c['text_soft']}; }}
+QPushButton#launcherFilter:checked {{ background: {c['selected']};
+    border-color: {c['primary']}; color: {c['selected_text']}; }}
+QPushButton#launcherFilter:hover {{ border-color: {c['primary']}; }}
 QPushButton#launcherHidden:hover {{ color: {c['primary_hover']}; }}
 
 QDialog {{ background: {c['bg']}; color: {c['text']}; font-size: 13px; }}

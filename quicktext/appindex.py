@@ -6,7 +6,7 @@ import time
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
-from . import pinyin, winapi as W
+from . import fuzzy, pinyin, query as Q, ranking, winapi as W
 
 INDEX_FILE = "apps.json"
 SAVE_DELAY = 700
@@ -51,7 +51,10 @@ def is_noise(name: str, ext: str = ".lnk") -> bool:
 
 
 def acronym(name: str) -> str:
-    """英文取每词首字母、中文段取拼音首字母：Visual Studio Code→vsc。"""
+    """英文取每词首字母、中文段取拼音首字母：Visual Studio Code→vsc。
+
+    纯数字词（如版本号 2016）保留完整，否则会被截成一位而搜不到。
+    """
     out = []
     for token in _SPLIT.split(name):
         if not token:
@@ -59,7 +62,10 @@ def acronym(name: str) -> str:
         letters = pinyin.initials(token)
         if not letters:
             continue
-        out.append(letters[0] if token[0].isascii() else letters)
+        if token[0].isascii() and not token.isdigit():
+            out.append(letters[0])
+        else:
+            out.append(letters)
     return "".join(out).lower()
 
 
@@ -162,8 +168,13 @@ class AppIndex(QObject):
         """预计算匹配字段，避免每次按键重复计算拼音。"""
         app["_name_l"] = app["name"].lower()
         app["_alias_l"] = app["alias"].lower()
+        app["_stem_l"] = os.path.splitext(app["name"])[0].lower()
+        app["_dir_l"] = os.path.dirname(app["path"]).lower()
         app["_pinyin"] = pinyin.initials(app["name"])
+        app["_pinyin_full"] = pinyin.full(app["name"])
+        app["_alias_pinyin_full"] = pinyin.full(app["alias"]) if app["alias"] else ""
         app["_acronym"] = acronym(app["name"])
+        app["_kind"] = "app"
 
     def save(self):
         payload = {
@@ -262,6 +273,8 @@ class AppIndex(QObject):
 
     @staticmethod
     def _score(app, q):
+        # 用户输入保留原样传进来，必须先小写化再与小写字段比较
+        q = q.lower()
         name, alias = app["_name_l"], app["_alias_l"]
         if q == name or (alias and q == alias):
             score = 1000
@@ -271,41 +284,41 @@ class AppIndex(QObject):
             score = 850
         elif app["_pinyin"].startswith(q):
             score = 800
+        elif app["_pinyin_full"].startswith(q) or app["_alias_pinyin_full"].startswith(q):
+            score = 780
         elif q in name or (alias and q in alias):
             score = 700
         elif q in app["_pinyin"]:
             score = 600
+        elif q in app["_pinyin_full"] or q in app["_alias_pinyin_full"]:
+            score = 580
         elif q in app["_acronym"]:
             score = 550
         else:
-            return 0
+            score = fuzzy.fuzzy_hit(q, (app["_name_l"], app["_alias_l"],
+                                        app["_pinyin_full"], app["_alias_pinyin_full"],
+                                        app["_pinyin"], app["_acronym"]))
+            if not score:
+                return 0
         if app["pinned"]:
             score += 300
-        score += min(int(app["useCount"] or 0), 20) * 5
-        if app["lastUsed"]:
-            days = (time.time() - app["lastUsed"]) / 86400.0
-            if days <= 1:
-                score += 40
-            elif days <= 7:
-                score += 20
-            elif days <= 30:
-                score += 10
-        return score
+        return score + ranking.smart_weight(app)
 
     def visible_apps(self):
         return [app for app in self.apps if not app["hidden"]]
 
     def search(self, keyword, limit=MAX_RESULTS):
-        q = (keyword or "").strip().lower()
+        """搜索应用。keyword 支持布尔语法与字段过滤，评分沿用原有加权。"""
+        expr = Q.parse(keyword)
         apps = self.visible_apps()
-        if not q:
-            apps.sort(key=lambda a: (not a["pinned"], -int(a["lastUsed"] or 0),
-                                     -int(a["useCount"] or 0), a["name"].lower()))
+        if expr.is_all():
+            apps.sort(key=lambda a: (not a["pinned"], -ranking.smart_weight(a),
+                                     a["name"].lower()))
             return apps[:limit]
         scored = []
         for app in apps:
-            score = self._score(app, q)
-            if score:
+            matched, score = Q.evaluate(expr, app, self._score)
+            if matched:
                 scored.append((score, app))
         scored.sort(key=lambda pair: (-pair[0], len(pair[1]["name"]),
                                       pair[1]["name"].lower()))

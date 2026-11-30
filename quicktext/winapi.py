@@ -124,6 +124,30 @@ def app_icon_path() -> str:
     return p if os.path.exists(p) else ""
 
 
+def local_drives(include_network=False) -> list:
+    """返回本机磁盘根目录。默认只取固定盘，与 Everything 的默认范围一致。
+
+    DRIVE_FIXED=3；DRIVE_REMOTE=4（映射到本机的网络盘通常也存用户文件）。
+    可移动盘、光驱、RAM 盘不纳入，避免扫描 U 盘或虚拟盘导致卡顿。
+    """
+    if not _win:
+        return []
+    drives = []
+    mask = _kernel32.GetLogicalDrives()
+    for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        if not (mask & (1 << index)):
+            continue
+        root = letter + ":\\"
+        try:
+            kind = _kernel32.GetDriveTypeW(root)
+        except OSError:
+            continue
+        if kind == 3 or (include_network and kind == 4):
+            if os.path.isdir(root):
+                drives.append(root)
+    return drives
+
+
 # ---------------------------------------------------------------------------
 # DPAPI 数据加密：密文与当前 Windows 用户账户绑定，不需要管理密钥
 # ---------------------------------------------------------------------------
