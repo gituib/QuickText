@@ -235,13 +235,13 @@ class MainWindow(QMainWindow):
 
         lay.addStretch(1)
 
-        # 分组侧栏的开关：收起时不占宽度，需要时才从导航条展开
-        self.nav_groups = self._rail_item("panel_left", "分组", p["rail_text"], checkable=True)
-        self.nav_groups.setProperty("toggle", "true")
+        # 分组侧栏的开关：收起时不占宽度，需要时才从导航条展开。
+        # 不能做成可勾选按钮：rail_group 是互斥按钮组，勾选状态下再次点击不会取消勾选
+        # （Qt 只允许取消 autoExclusive 组内唯一选中项），收起动作会因此永远拿不到 False。
+        self.nav_groups = self._rail_item("panel_left", "分组", p["rail_text"])
         self._group_visible = bool(self.store.settings.get("groupSidebar", False))
-        self.nav_groups.setChecked(self._group_visible)
         self.nav_groups.clicked.connect(
-            lambda checked=False: self.set_groups_visible(bool(checked)))
+            lambda: self.set_groups_visible(not self.groups_visible()))
         lay.addWidget(self.nav_groups, 0, Qt.AlignHCenter)
 
         line = QFrame()
@@ -279,14 +279,38 @@ class MainWindow(QMainWindow):
         p = theme.palette(self._theme_index)
         for btn in (self.nav_library, self.nav_launcher, self.nav_panel,
                     self.nav_groups, self.nav_pause, self.nav_settings):
+            if btn is None:
+                continue
             name = btn.property("railIcon")
-            active = btn.isChecked()
+            active = self._rail_active(btn)
             color = p["rail_active_text"] if active else p["rail_text"]
             btn.setIcon(QIcon(theme.icon(name, color, 20)))
+
+    @staticmethod
+    def _rail_active(btn):
+        """导航项是否处于高亮态：开关型（分组）看自定义状态，其余看 checked。"""
+        if btn.property("toggle") == "true":
+            return bool(btn.property("switchedOn"))
+        return btn.isChecked()
 
     # ------------------------------------------------------------ 分组侧栏
     def groups_visible(self):
         return bool(getattr(self, "_group_visible", False))
+
+    def _sync_groups_button(self):
+        """分组按钮的高亮由侧栏状态驱动，样式表请自行下发一次。"""
+        btn = getattr(self, "nav_groups", None)
+        if btn is None:
+            return
+        btn.setProperty("switchedOn", self.groups_visible())
+        btn.setProperty("toggle", "true")
+        btn.setToolTip("收起分组侧栏" if self.groups_visible()
+                       else "展开分组侧栏，按分组筛选短语")
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+        btn.update()
+        # _build_rail 阶段后面的导航项还没创建，_restyle_rail 内部已跳过 None
+        self._restyle_rail()
 
     def set_groups_visible(self, visible, persist=True):
         """展开/收起分组侧栏。收起后侧栏宽度归零，列表区域整体左移。"""
@@ -295,12 +319,7 @@ class MainWindow(QMainWindow):
             self.sidebar.setVisible(visible)
         self._group_visible = visible
         if hasattr(self, "nav_groups"):
-            self.nav_groups.blockSignals(True)
-            self.nav_groups.setChecked(visible)
-            self.nav_groups.blockSignals(False)
-            self.nav_groups.setToolTip(
-                "收起分组侧栏" if visible else "展开分组侧栏，按分组筛选短语")
-            self._restyle_rail()
+            self._sync_groups_button()
         if persist and hasattr(self, "store"):
             self.store.settings["groupSidebar"] = visible
             try:

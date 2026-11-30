@@ -477,7 +477,7 @@ QToolButton#railItem {{ background: transparent; border: none; border-radius: 10
     padding: 4px 0 3px 0; color: {c['rail_text']}; font-size: 12px; }}
 QToolButton#railItem:hover {{ background: {c['rail_hover']}; color: {c['rail_text_hover']}; }}
 QToolButton#railItem:checked {{ background: {c['rail_active']}; color: {c['rail_active_text']}; }}
-QToolButton#railItem[toggle="true"]:checked {{ background: {c['rail_hover']};
+QToolButton#railItem[toggle="true"][switchedOn="true"] {{ background: {c['rail_hover']};
     color: {c['rail_active_text']}; }}
 QToolButton#railItem:focus {{ border: 1px solid {c['rail_active_text']}; }}
 QToolButton#railItem::menu-indicator {{ image: none; width: 0; }}
