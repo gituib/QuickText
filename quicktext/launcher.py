@@ -225,9 +225,11 @@ class _ResultDelegate(QStyledItemDelegate):
         font = painter.font()
         font.setPointSize(9)
         painter.setFont(font)
+        # PySide6 没有 drawText(x, y, w, h, QTextOption, str) 这个重载，
+        # 必须传 QRectF + text + QTextOption，否则每画一行都会抛 TypeError。
         option_text = QTextOption(Qt.AlignLeft | Qt.AlignVCenter)
-        painter.drawText(text_left, rect.top() + 29, rect.width() - 58, 18,
-                         option_text, sub)
+        painter.drawText(QRectF(text_left, rect.top() + 29, rect.width() - 58, 18),
+                         sub, option_text)
         if selected:
             painter.fillRect(rect.adjusted(0, 0, 0, -rect.height() + 2),
                              QColor(self._accent))
@@ -511,8 +513,12 @@ class LauncherDialog(QDialog):
             if first < self.list.count():
                 self.list.setCurrentRow(first)
         else:
-            text = "正在后台建立文件索引，完成后会自动刷新…" if self.file_index.scanning \
-                else "没有匹配的应用或文件 · 可在设置里添加搜索目录"
+            if self.file_index.loading:
+                text = "正在后台加载文件索引缓存…"
+            elif self.file_index.scanning:
+                text = "正在后台建立文件索引，完成后会自动刷新…"
+            else:
+                text = "没有匹配的应用或文件 · 可在设置里添加搜索目录"
             item = QListWidgetItem(text)
             item.setFlags(Qt.NoItemFlags)
             item.setTextAlignment(Qt.AlignCenter)
@@ -522,7 +528,9 @@ class LauncherDialog(QDialog):
         self.btn_hidden.setText("已隐藏 %d 项" % hidden if hidden else "")
         self.btn_hidden.setVisible(hidden > 0)
         status = ""
-        if self.file_index.scanning:
+        if self.file_index.loading:
+            status = "文件索引加载中… · "
+        elif self.file_index.scanning:
             total = getattr(self.file_index, "progress_total", 0)
             done = getattr(self.file_index, "progress_done", 0)
             label = getattr(self.file_index, "progress_label", "")
