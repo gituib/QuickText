@@ -1,16 +1,26 @@
-"""主窗口。"""
-from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMainWindow, QMenu, QPushButton, QTableWidget,
-                               QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
+"""主窗口。
 
-from . import winapi as W
-from . import theme
-from .phrase_dialog import PhraseDialog
-from .settings_dialog import SettingsDialog
-from .store import PhraseStore, StoreError, mask_text
+信息架构（v2）：
+    最左 · 图标导航条（rail）：短语库 / 速搜 / 悬浮面板 —— 全局入口，图标+文字竖排
+    左侧 · 分组侧栏（sidebar）：当前视图内的分组筛选，仅短语库需要
+    顶部 · 命令栏（topbar）：页面标题与计数 · 搜索 · 显示内容开关 · 更多 · 新建
+    主体 · 卡片列表：一屏完成浏览、选择、拖拽排序
+    底部 · 状态栏：单行操作反馈与统计（不再重复顶部的计数）
+
+所有对外信号与公开方法保持与 v1 一致，app.py 的接线无需改动。
+"""
+import re
+
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QFrame, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMainWindow, QMenu, QPushButton,
+                               QSizePolicy, QTableWidget, QTableWidgetItem, QToolButton,
+                               QVBoxLayout, QWidget)
+
+from . import theme, winapi as W
+from .store import mask_text
 from .version import __version__
 
 
@@ -26,8 +36,23 @@ def _action(parent, text, slot=None, shortcut=None, checkable=False, checked=Fal
     return act
 
 
+def _icon_button(name, color, size=18, obj="iconBtn", tip="", side=30):
+    """统一的图标按钮：线性 svg 图标，正方形，悬停有底色。"""
+    btn = QToolButton()
+    btn.setObjectName(obj)
+    btn.setIcon(QIcon(theme.icon(name, color, size)))
+    btn.setIconSize(QSize(size, size))
+    btn.setFixedSize(side, side)
+    btn.setCursor(Qt.PointingHandCursor)
+    if tip:
+        btn.setToolTip(tip)
+    btn.setAutoRaise(True)
+    return btn
+
+
 class PhraseTable(QTableWidget):
     """支持拖拽调整顺序的短语表格。"""
+
     orderChanged = Signal(list)
 
     def __init__(self, rows, cols, parent=None):
@@ -119,17 +144,18 @@ class MainWindow(QMainWindow):
     phrasesMoveRequested = Signal(list, str)
     privacyChanged = Signal(bool)
 
-    def __init__(self, store: PhraseStore):
+    def __init__(self, store):
         super().__init__()
         self.store = store
         self.paused = False
+        self._theme_index = int(store.settings.get("uiTheme", 1))
         self.setWindowTitle(W.APP_TITLE)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         icon = W.app_icon_path()
         if icon:
             self.setWindowIcon(QIcon(icon))
-        self.resize(1080, 700)
-        self.setMinimumSize(760, 520)
+        self.resize(1180, 760)
+        self.setMinimumSize(900, 560)
         # 搜索/分组输入做短延迟合并，避免每个按键都重建整张表格
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -146,62 +172,333 @@ class MainWindow(QMainWindow):
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        root.addWidget(self._build_rail())
         root.addWidget(self._build_sidebar())
 
         content = QWidget()
         content.setObjectName("content")
         outer = QVBoxLayout(content)
-        outer.setContentsMargins(26, 22, 26, 14)
-        outer.setSpacing(14)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_topbar())
+        outer.addWidget(self._build_body(), 1)
         root.addWidget(content, 1)
 
-        # 页头：标题 + 统计 + 更多 / 新建
-        header = QHBoxLayout()
-        header.setSpacing(10)
+        self.setCentralWidget(central)
+        self.status = self.statusBar()
+        self.status.showMessage("就绪")
+        self.lbl_stats = QLabel("")
+        self.status.addPermanentWidget(self.lbl_stats)
+        self._build_menus()
+        # 侧栏默认隐藏（设置项 groupSidebar）：状态在菜单建好后再同步一次
+        self.set_groups_visible(bool(self.store.settings.get("groupSidebar", False)),
+                                persist=False)
+
+    # ------------------------------------------------------------ 图标导航条
+    def _build_rail(self):
+        rail = QWidget()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(theme.metrics()["rail_w"])
+        lay = QVBoxLayout(rail)
+        lay.setContentsMargins(0, 14, 0, 14)
+        lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignHCenter)
+
+        mark = QLabel("速")
+        mark.setObjectName("railMark")
+        mark.setFixedSize(34, 34)
+        mark.setAlignment(Qt.AlignCenter)
+        mark.setToolTip(W.APP_TITLE)
+        lay.addWidget(mark, 0, Qt.AlignHCenter)
+        lay.addSpacing(14)
+
+        p = theme.palette(self._theme_index)
+        self.rail_group = QButtonGroup(self)
+        self.rail_group.setExclusive(True)
+
+        self.nav_library = self._rail_item("library", "短语库", p["rail_text"], checkable=True)
+        self.nav_library.setChecked(True)
+        self.nav_library.clicked.connect(self._on_nav_library)
+        lay.addWidget(self.nav_library, 0, Qt.AlignHCenter)
+
+        self.nav_launcher = self._rail_item("search", "速搜", p["rail_text"])
+        self.nav_launcher.setToolTip("一个搜索框同时找应用与文件")
+        self.nav_launcher.clicked.connect(lambda: self.launcherRequested.emit())
+        lay.addWidget(self.nav_launcher, 0, Qt.AlignHCenter)
+
+        self.nav_panel = self._rail_item("panel", "悬浮面板", p["rail_text"], checkable=True)
+        self.nav_panel.setToolTip("把常用短语钉在屏幕边上")
+        self.nav_panel.setChecked(bool(self.store.settings.get("showFloatingPanel", False)))
+        self.nav_panel.clicked.connect(
+            lambda checked=False: self.floatingPanelRequested.emit(bool(checked)))
+        lay.addWidget(self.nav_panel, 0, Qt.AlignHCenter)
+
+        lay.addStretch(1)
+
+        # 分组侧栏的开关：收起时不占宽度，需要时才从导航条展开。
+        # 不能做成可勾选按钮：rail_group 是互斥按钮组，勾选状态下再次点击不会取消勾选
+        # （Qt 只允许取消 autoExclusive 组内唯一选中项），收起动作会因此永远拿不到 False。
+        self.nav_groups = self._rail_item("panel_left", "分组", p["rail_text"])
+        self._group_visible = bool(self.store.settings.get("groupSidebar", False))
+        self.nav_groups.clicked.connect(
+            lambda: self.set_groups_visible(not self.groups_visible()))
+        lay.addWidget(self.nav_groups, 0, Qt.AlignHCenter)
+
+        line = QFrame()
+        line.setObjectName("railSep")
+        line.setFixedSize(28, 1)
+        lay.addWidget(line, 0, Qt.AlignHCenter)
+        lay.addSpacing(6)
+
+        self.nav_pause = self._rail_item("pause", "暂停", p["rail_text"], checkable=True)
+        self.nav_pause.setToolTip("暂停全部快捷键（快捷键输入不会被触发）")
+        self.nav_pause.clicked.connect(lambda: self.pauseRequested.emit())
+        lay.addWidget(self.nav_pause, 0, Qt.AlignHCenter)
+
+        self.nav_settings = self._rail_item("settings", "设置", p["rail_text"])
+        self.nav_settings.setToolTip("快捷键、输入方式与外观")
+        self.nav_settings.clicked.connect(lambda: self.settingsRequested.emit())
+        lay.addWidget(self.nav_settings, 0, Qt.AlignHCenter)
+        return rail
+    def _rail_item(self, icon_name, text, color, checkable=False):
+        btn = QToolButton()
+        btn.setObjectName("railItem")
+        btn.setCheckable(checkable)
+        btn.setCursor(Qt.PointingHandCursor)
+        # 60px 宽：12px 四字（“悬浮面板”48px）两侧各留 6px，避免贴边换行
+        btn.setFixedSize(60, 52)
+        btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        btn.setIcon(QIcon(theme.icon(icon_name, color, 20)))
+        btn.setIconSize(QSize(20, 20))
+        btn.setText(text)
+        btn.setProperty("railIcon", icon_name)
+        self.rail_group.addButton(btn)
+        return btn
+
+    def _restyle_rail(self):
+        p = theme.palette(self._theme_index)
+        for btn in (self.nav_library, self.nav_launcher, self.nav_panel,
+                    self.nav_groups, self.nav_pause, self.nav_settings):
+            if btn is None:
+                continue
+            name = btn.property("railIcon")
+            active = self._rail_active(btn)
+            color = p["rail_active_text"] if active else p["rail_text"]
+            btn.setIcon(QIcon(theme.icon(name, color, 20)))
+
+    @staticmethod
+    def _rail_active(btn):
+        """导航项是否处于高亮态：开关型（分组）看自定义状态，其余看 checked。"""
+        if btn.property("toggle") == "true":
+            return bool(btn.property("switchedOn"))
+        return btn.isChecked()
+
+    # ------------------------------------------------------------ 分组侧栏
+    def groups_visible(self):
+        return bool(getattr(self, "_group_visible", False))
+
+    def _sync_groups_button(self):
+        """分组按钮的高亮由侧栏状态驱动，样式表请自行下发一次。"""
+        btn = getattr(self, "nav_groups", None)
+        if btn is None:
+            return
+        btn.setProperty("switchedOn", self.groups_visible())
+        btn.setProperty("toggle", "true")
+        btn.setToolTip("收起分组侧栏" if self.groups_visible()
+                       else "展开分组侧栏，按分组筛选短语")
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+        btn.update()
+        # _build_rail 阶段后面的导航项还没创建，_restyle_rail 内部已跳过 None
+        self._restyle_rail()
+
+    def set_groups_visible(self, visible, persist=True):
+        """展开/收起分组侧栏。收起后侧栏宽度归零，列表区域整体左移。"""
+        visible = bool(visible)
+        if hasattr(self, "sidebar"):
+            self.sidebar.setVisible(visible)
+        self._group_visible = visible
+        if hasattr(self, "nav_groups"):
+            self._sync_groups_button()
+        if persist and hasattr(self, "store"):
+            self.store.settings["groupSidebar"] = visible
+            try:
+                self.store.save()
+            except Exception:
+                pass
+        if not visible:
+            # 收起时不能残留分组筛选，否则列表被看不到的条件过滤
+            if self._current_group() is not None and hasattr(self, "group_list"):
+                self.group_list.blockSignals(True)
+                if self.group_list.count():
+                    self.group_list.setCurrentRow(0)
+                self.group_list.blockSignals(False)
+            self.refresh()
+        act = getattr(self, "act_groups", None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(visible)
+            act.blockSignals(False)
+
+    def _build_sidebar(self):
+        side = QWidget()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(theme.metrics()["sidebar_w"])
+        self.sidebar = side
+        lay = QVBoxLayout(side)
+        lay.setContentsMargins(12, 16, 12, 12)
+        lay.setSpacing(4)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(8, 0, 0, 0)
+        head.setSpacing(4)
+        label = QLabel("分组")
+        label.setObjectName("sidebarTitle")
+        head.addWidget(label)
+        head.addStretch(1)
+        self.btn_group_add = QToolButton()
+        self.btn_group_add.setObjectName("sidebarAction")
+        self.btn_group_add.setIcon(QIcon(theme.icon("plus", theme.palette(
+            self._theme_index)["muted_text"], 15)))
+        self.btn_group_add.setIconSize(QSize(15, 15))
+        self.btn_group_add.setFixedSize(24, 24)
+        self.btn_group_add.setCursor(Qt.PointingHandCursor)
+        self.btn_group_add.setToolTip("新建分组")
+        self.btn_group_add.clicked.connect(lambda: self.groupAddRequested.emit())
+        head.addWidget(self.btn_group_add)
+        self.sidebar_head = head
+        lay.addLayout(head)
+        lay.addSpacing(4)
+
+        self.group_list = GroupList()
+        self.group_list.setObjectName("groupList")
+        self.group_list.setFrameShape(QFrame.NoFrame)
+        self.group_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.group_list.setToolTip("点击按分组筛选；拖动分组名可调整顺序；右键可新建、重命名或删除分组")
+        self.group_list.itemSelectionChanged.connect(self.schedule_refresh)
+        self.group_list.orderChanged.connect(self.groupOrderRequested.emit)
+        self.group_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.group_list.customContextMenuRequested.connect(self._show_group_menu)
+        lay.addWidget(self.group_list, 1)
+
+        line = QFrame()
+        line.setObjectName("hairline")
+        line.setFrameShape(QFrame.HLine)
+        line.setFixedHeight(1)
+        lay.addWidget(line)
+        lay.addSpacing(2)
+        version = QLabel("v%s · 本地存储" % __version__)
+        version.setObjectName("versionLabel")
+        version.setStyleSheet("color: %s; font-size: 10px;" % theme.palette(
+            self._theme_index)["nav_section"])
+        lay.addWidget(version)
+        return side
+
+    # ------------------------------------------------------------ 顶部命令栏
+    def _build_topbar(self):
+        bar = QWidget()
+        bar.setObjectName("topbar")
+        bar.setFixedHeight(theme.metrics()["topbar_h"])
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(22, 0, 20, 0)
+        lay.setSpacing(10)
+
         titles = QVBoxLayout()
-        titles.setSpacing(3)
+        titles.setSpacing(1)
+        titles.setContentsMargins(0, 0, 0, 0)
         self.lbl_page_title = QLabel("短语库")
         self.lbl_page_title.setObjectName("pageTitle")
         self.lbl_page_sub = QLabel("共 0 条短语 · 0 条已启用")
         self.lbl_page_sub.setObjectName("pageSubtitle")
+        for lbl in (self.lbl_page_title, self.lbl_page_sub):
+            lbl.setFixedHeight(17 if lbl is self.lbl_page_title else 15)
+        # 副标题含计数，长度会变化，按常见最宽形态预留，避免被搜索框挤成省略
+        self.lbl_page_sub.setMinimumWidth(200)
+        titles.addStretch(1)
         titles.addWidget(self.lbl_page_title)
         titles.addWidget(self.lbl_page_sub)
-        header.addLayout(titles, 1)
+        titles.addStretch(1)
+        # 标题区固定为文字宽，剩余空间全部给搜索框，避免搜索框被挤窄
+        title_host = QWidget()
+        title_host.setLayout(titles)
+        title_host.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        lay.addWidget(title_host)
 
-        self.btn_more = QToolButton()
-        self.btn_more.setObjectName("moreButton")
-        self.btn_more.setText("•••")
-        self.btn_more.setFixedSize(36, 36)
-        self.btn_more.setCursor(Qt.PointingHandCursor)
-        self.btn_more.setPopupMode(QToolButton.InstantPopup)
-        self.btn_more.setToolTip("更多操作")
-        header.addWidget(self.btn_more, 0, Qt.AlignVCenter)
-
-        self.btn_add = self._kind_button("+ 新建短语", "primary", self.addRequested, 36)
-        self.btn_add.setMinimumWidth(118)
-        header.addWidget(self.btn_add, 0, Qt.AlignVCenter)
-        outer.addLayout(header)
-
-        # 搜索行
-        search_row = QHBoxLayout()
-        search_row.setSpacing(10)
         self.search = QLineEdit()
         self.search.setObjectName("search")
         self.search.setPlaceholderText("搜索名称、缩写、拼音首字母或内容")
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumHeight(40)
+        # 可伸缩：宽窗口 300px，窄窗口收到 160px，避免把右侧按钮挤出边界
+        self.search.setMinimumWidth(160)
+        self.search.setMaximumWidth(320)
+        self.search.setFixedHeight(34)
         self.search.textChanged.connect(self.schedule_refresh)
-        search_row.addWidget(self.search, 1)
-        self.btn_privacy = QPushButton("隐藏内容")
+        lay.addWidget(self.search, 1)
+
+        self.btn_privacy = QPushButton()
         self.btn_privacy.setProperty("kind", "ghost")
         self.btn_privacy.setCursor(Qt.PointingHandCursor)
-        self.btn_privacy.setMinimumHeight(40)
+        self.btn_privacy.setFixedHeight(34)
+        self.btn_privacy.setIconSize(QSize(16, 16))
         self.btn_privacy.clicked.connect(self.toggle_text_visibility)
-        search_row.addWidget(self.btn_privacy)
+        lay.addWidget(self.btn_privacy)
         self._sync_privacy_button()
-        outer.addLayout(search_row)
 
-        # 内容区：表格 + 空状态叠加
+        self.btn_more = _icon_button("more", theme.palette(
+            self._theme_index)["text_soft"], 18, tip="更多操作", side=34)
+        self.btn_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_more.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
+        lay.addWidget(self.btn_more)
+
+        self.btn_add = self._kind_button("新建短语", "primary", self.addRequested, 34)
+        self.btn_add.setIcon(QIcon(theme.icon(
+            "plus", theme.palette(self._theme_index)["on_primary"], 15, 2.0)))
+        self.btn_add.setIconSize(QSize(15, 15))
+        self.btn_add.setMinimumWidth(108)
+        lay.addWidget(self.btn_add)
+        self.topbar = bar
+        # 顶部命令栏是白色表面，按钮用中等字重（700 在 12px 中文下偏粗）
+        bar.setStyleSheet("QPushButton[kind=\"primary\"] { font-weight: 600; }")
+        return bar
+
+    def _build_body(self):
+        body = QWidget()
+        body.setObjectName("content")
+        outer = QVBoxLayout(body)
+        outer.setContentsMargins(22, 14, 22, 12)
+        outer.setSpacing(10)
+
+        # 筛选行：数量 + 状态分段 + 拖拽提示
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        self.segment = QWidget()
+        self.segment.setObjectName("segmentBar")
+        seg_lay = QHBoxLayout(self.segment)
+        seg_lay.setContentsMargins(3, 3, 3, 3)
+        seg_lay.setSpacing(2)
+        self.seg_all = self._segment_button("全部", True)
+        self.seg_on = self._segment_button("已启用", False)
+        self.seg_off = self._segment_button("已停用", False)
+        for btn in (self.seg_all, self.seg_on, self.seg_off):
+            seg_lay.addWidget(btn)
+        self.seg_all.clicked.connect(lambda: self._set_filter(None))
+        self.seg_on.clicked.connect(lambda: self._set_filter(True))
+        self.seg_off.clicked.connect(lambda: self._set_filter(False))
+        filter_row.addWidget(self.segment)
+        filter_row.addStretch(1)
+        self.tip_drag = QLabel("拖动行可调整顺序")
+        self.tip_drag.setObjectName("footNote")
+        filter_row.addWidget(self.tip_drag)
+        outer.addLayout(filter_row)
+
+        # 卡片式列表
+        card = QWidget()
+        card.setObjectName("listCard")
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(1, 1, 1, 1)
+        card_lay.setSpacing(0)
+
         self.table = PhraseTable(0, 4)
         self.table.setObjectName("phrases")
         self.table.setHorizontalHeaderLabels(["名称", "分组", "快捷键", "内容"])
@@ -216,6 +513,7 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
+        self.table.setFrameShape(QFrame.NoFrame)
         self.table.itemSelectionChanged.connect(self._update_buttons)
         self.table.doubleClicked.connect(lambda _idx: self.editRequested.emit())
         self.table.orderChanged.connect(self.reorderRequested.emit)
@@ -227,142 +525,66 @@ class MainWindow(QMainWindow):
         header_view.setSectionResizeMode(2, QHeaderView.Interactive)
         header_view.setSectionResizeMode(3, QHeaderView.Stretch)
         header_view.setStretchLastSection(True)
-        header_view.setFixedHeight(38)
-        self.table.setColumnWidth(0, 170)
-        self.table.setColumnWidth(1, 110)
-        self.table.setColumnWidth(2, 118)
+        header_view.setFixedHeight(34)
+        header_view.setHighlightSections(False)
+        self.table.setColumnWidth(0, 200)
+        self.table.setColumnWidth(1, 86)
+        self.table.setColumnWidth(2, 104)
         header_view.sectionResized.connect(self._on_section_resized)
-        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.verticalHeader().setDefaultSectionSize(theme.metrics()["row_h"])
 
-        self.empty_hint = QLabel("还没有短语\n点击右上角「新建短语」开始添加", self.table.viewport())
-        self.empty_hint.setObjectName("emptyHint")
-        self.empty_hint.setAlignment(Qt.AlignCenter)
-        self.empty_hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.empty_hint.hide()
-        outer.addWidget(self.table, 1)
+        self.empty_title = QLabel("还没有短语", self.table.viewport())
+        self.empty_title.setObjectName("emptyTitle")
+        self.empty_title.setAlignment(Qt.AlignCenter)
+        self.empty_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.empty_body = QLabel("点击右上角「新建短语」开始记录", self.table.viewport())
+        self.empty_body.setObjectName("emptyBody")
+        self.empty_body.setAlignment(Qt.AlignCenter)
+        self.empty_body.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.empty_glyph = QLabel("", self.table.viewport())
+        self.empty_glyph.setObjectName("emptyGlyph")
+        self.empty_glyph.setFixedSize(44, 44)
+        self.empty_glyph.setAlignment(Qt.AlignCenter)
+        self.empty_glyph.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        for w in (self.empty_title, self.empty_body, self.empty_glyph):
+            w.hide()
 
-        # 底部操作栏
-        bottom = QHBoxLayout()
-        bottom.setSpacing(8)
-        self.btn_edit = self._kind_button("修改", "ghost", self.editRequested)
-        self.btn_delete = self._kind_button("删除", "danger", self.deleteRequested)
-        bottom.addWidget(self.btn_edit)
-        bottom.addWidget(self.btn_delete)
-        bottom.addStretch(1)
-        self.tip_drag = QLabel("拖动行可调整顺序")
-        self.tip_drag.setObjectName("pageSubtitle")
-        bottom.addWidget(self.tip_drag)
-        bottom.addSpacing(8)
-        self.btn_import = self._kind_button("导入", "ghost", self.importRequested)
-        self.btn_export = self._kind_button("导出", "ghost", self.exportRequested)
-        bottom.addWidget(self.btn_import)
-        bottom.addWidget(self.btn_export)
-        outer.addLayout(bottom)
+        card_lay.addWidget(self.table, 1)
+        outer.addWidget(card, 1)
 
-        self.setCentralWidget(central)
-        self.status = self.statusBar()
-        self.status.showMessage("就绪")
-        self.lbl_stats = QLabel("共 0 条 · 启用 0 条")
-        self.status.addPermanentWidget(self.lbl_stats)
+        # 底部操作行：低频操作靠左、删除靠右，与列表同宽对齐
+        foot = QHBoxLayout()
+        foot.setSpacing(6)
+        foot.setContentsMargins(0, 0, 0, 0)
+        self.btn_edit = self._kind_button("修改", "quiet", self.editRequested, 30)
+        self.btn_delete = self._kind_button("删除", "danger", self.deleteRequested, 30)
+        self.btn_import = self._kind_button("导入", "quiet", self.importRequested, 30)
+        self.btn_export = self._kind_button("导出", "quiet", self.exportRequested, 30)
+        foot.addWidget(self.btn_edit)
+        foot.addWidget(self.btn_delete)
+        foot.addStretch(1)
+        foot.addWidget(self.btn_import)
+        foot.addWidget(self.btn_export)
+        outer.addLayout(foot)
+        return body
 
-        self._build_menus()
+    def _segment_button(self, text, checked):
+        btn = QPushButton(text)
+        btn.setObjectName("segmentBtn")
+        btn.setCheckable(True)
+        btn.setChecked(checked)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedHeight(26)
+        return btn
 
-    # -------------------------------------------------------------- 侧边栏
-    def _build_sidebar(self):
-        side = QWidget()
-        side.setObjectName("sidebar")
-        side.setFixedWidth(216)
-        lay = QVBoxLayout(side)
-        lay.setContentsMargins(16, 20, 16, 14)
-        lay.setSpacing(6)
-
-        brand = QHBoxLayout()
-        brand.setSpacing(10)
-        mark = QLabel("速")
-        mark.setObjectName("brandMark")
-        mark.setFixedSize(38, 38)
-        brand.addWidget(mark)
-        names = QVBoxLayout()
-        names.setSpacing(1)
-        name = QLabel("速填文本")
-        name.setObjectName("brandName")
-        tag = QLabel("QUICKTEXT")
-        tag.setObjectName("brandTag")
-        names.addWidget(name)
-        names.addWidget(tag)
-        brand.addLayout(names, 1)
-        lay.addLayout(brand)
-        lay.addSpacing(20)
-
-        lay.addWidget(self._nav_section("工作区"))
-        lay.addSpacing(2)
-        self.nav_library = self._nav_button("短语库")
-        self.nav_library.setCheckable(True)
-        self.nav_library.setChecked(True)
-        self.nav_library.clicked.connect(self._on_nav_library)
-        lay.addWidget(self.nav_library)
-
-        self.nav_launcher = self._nav_button("速搜")
-        self.nav_launcher.setToolTip("一个搜索框同时找应用与文件")
-        self.nav_launcher.clicked.connect(lambda: self.launcherRequested.emit())
-        lay.addWidget(self.nav_launcher)
-
-        self.nav_panel = self._nav_button("悬浮面板")
-        self.nav_panel.setCheckable(True)
-        self.nav_panel.setChecked(bool(self.store.settings.get("showFloatingPanel", False)))
-        self.nav_panel.clicked.connect(
-            lambda checked=False: self.floatingPanelRequested.emit(bool(checked)))
-        lay.addWidget(self.nav_panel)
-
-        lay.addSpacing(16)
-        group_head = QHBoxLayout()
-        group_head.setContentsMargins(0, 0, 0, 0)
-        group_head.setSpacing(4)
-        group_head.addWidget(self._nav_section("分组"))
-        group_head.addStretch(1)
-        self.btn_group_add = QToolButton()
-        self.btn_group_add.setObjectName("navSectionAction")
-        self.btn_group_add.setText("+")
-        self.btn_group_add.setFixedSize(24, 20)
-        self.btn_group_add.setCursor(Qt.PointingHandCursor)
-        self.btn_group_add.setToolTip("新建分组")
-        self.btn_group_add.clicked.connect(lambda: self.groupAddRequested.emit())
-        group_head.addWidget(self.btn_group_add, 0, Qt.AlignVCenter)
-        lay.addLayout(group_head)
-        lay.addSpacing(2)
-        self.group_list = GroupList()
-        self.group_list.setObjectName("groupList")
-        self.group_list.setFrameShape(QFrame.NoFrame)
-        self.group_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.group_list.setToolTip("点击按分组筛选；拖动分组名可调整顺序；右键可新建、重命名或删除分组")
-        self.group_list.itemSelectionChanged.connect(self.schedule_refresh)
-        self.group_list.orderChanged.connect(self.groupOrderRequested.emit)
-        self.group_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.group_list.customContextMenuRequested.connect(self._show_group_menu)
-        lay.addWidget(self.group_list, 1)
-
-        lay.addSpacing(6)
-        line = QFrame()
-        line.setObjectName("hairline")
-        line.setFrameShape(QFrame.HLine)
-        line.setFixedHeight(1)
-        lay.addWidget(line)
-        lay.addSpacing(4)
-
-        self.nav_settings = self._nav_button("设置")
-        self.nav_settings.clicked.connect(lambda: self.settingsRequested.emit())
-        lay.addWidget(self.nav_settings)
-
-        self.nav_pause = self._nav_button("暂停快捷键")
-        self.nav_pause.setCheckable(True)
-        self.nav_pause.clicked.connect(lambda: self.pauseRequested.emit())
-        lay.addWidget(self.nav_pause)
-
-        lay.addSpacing(6)
-        version = QLabel("v%s · 自动输入" % __version__)
-        version.setObjectName("versionLabel")
-        lay.addWidget(version)
-        return side
+    def _set_filter(self, enabled):
+        self._enabled_filter = enabled
+        buckets = ((self.seg_all, None), (self.seg_on, True), (self.seg_off, False))
+        for btn, value in buckets:
+            btn.blockSignals(True)
+            btn.setChecked(value is enabled)
+            btn.blockSignals(False)
+        self.refresh()
 
     def _nav_section(self, text):
         label = QLabel(text)
@@ -383,11 +605,11 @@ class MainWindow(QMainWindow):
         self.nav_library.setChecked(True)
         self.search.setFocus()
 
-    def _kind_button(self, text, kind, signal, height=34):
+    def _kind_button(self, text, kind, signal, height=32):
         btn = QPushButton(text)
         btn.setProperty("kind", kind)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setMinimumHeight(height)
+        btn.setFixedHeight(height)
         btn.clicked.connect(signal.emit)
         return btn
 
@@ -402,15 +624,19 @@ class MainWindow(QMainWindow):
         self.privacyChanged.emit(self.text_hidden())
         try:
             self.store.save()
-        except StoreError:
+        except Exception:
             pass
 
     def _sync_privacy_button(self):
         hidden = self.text_hidden()
-        self.btn_privacy.setText("显示内容" if hidden else "隐藏内容")
+        p = theme.palette(self._theme_index)
+        self.btn_privacy.setText("已遮挡" if hidden else "内容可见")
+        self.btn_privacy.setIcon(QIcon(theme.icon(
+            "eye_off" if hidden else "eye", p["text_soft"], 16)))
         self.btn_privacy.setToolTip(
             "「内容」列已遮挡，点击恢复显示" if hidden
             else "遮挡「内容」列，避免旁人看到短语正文")
+        self.btn_privacy.setProperty("hiddenText", hidden)
 
     def _build_menus(self):
         bar = self.menuBar()
@@ -439,7 +665,8 @@ class MainWindow(QMainWindow):
         m_set = bar.addMenu("设置(&S)")
         m_set.addAction(_action(self, "选项(&O)…", self.optionsRequested.emit, "Ctrl+O"))
         m_set.addSeparator()
-        self.act_pause = _action(self, "暂停快捷键", self.pauseRequested.emit, "Ctrl+Alt+P", checkable=True)
+        self.act_pause = _action(self, "暂停快捷键", self.pauseRequested.emit, "Ctrl+Alt+P",
+                                 checkable=True)
         m_set.addAction(self.act_pause)
 
         m_view = bar.addMenu("查看(&V)")
@@ -450,35 +677,59 @@ class MainWindow(QMainWindow):
             checkable=True,
             checked=bool(self.store.settings.get("showFloatingPanel", False)))
         m_view.addAction(self.act_panel)
+        self.act_groups = _action(
+            self, "分组侧栏(&G)",
+            lambda checked=False: self.set_groups_visible(bool(checked)),
+            checkable=True,
+            checked=bool(self.store.settings.get("groupSidebar", False)))
+        self.act_groups.setShortcut(QKeySequence("Ctrl+G"))
+        m_view.addAction(self.act_groups)
         m_view.addAction(_action(self, "速搜（应用与文件）",
                                  lambda: self.launcherRequested.emit()))
         m_view.addAction(_action(self, "聚焦搜索", lambda: self.search.setFocus(), "Ctrl+F"))
 
-        # 顶部“更多”菜单复用同一组动作，菜单栏本身隐藏以保持界面干净
+        # 顶部「更多」菜单复用同一组动作；菜单是独立弹窗，样式需自己下发
         self.more_menu = QMenu(self)
         self.more_menu.addActions(m_file.actions())
         self.more_menu.addSeparator()
         self.more_menu.addActions(m_set.actions())
         self.more_menu.addSeparator()
         self.more_menu.addActions(m_view.actions())
+        for act in self.more_menu.actions():
+            # 助记符「(&A)」在弹出菜单里会显示成下划线字母，对鼠标用户是噪声
+            act.setText(re.sub(r"\(&\w\)", "", act.text()).strip())
+        # 含可勾选项时 Qt 会预留勾选列与子菜单箭头列，菜单因此偏宽（Qt 固有行为）
         self.btn_more.setMenu(self.more_menu)
+        self.more_menu.setStyleSheet(theme.build_stylesheet(self._theme_index, "dialog"))
 
     # --------------------------------------------------------------- theme
     def apply_theme(self, refresh=True):
         idx = int(self.store.settings.get("uiTheme", 1))
+        self._theme_index = idx
         self.setStyleSheet(theme.build_stylesheet(idx, "main"))
         p = theme.palette(idx)
         self.disabled_color = p["disabled"]
         self.muted_color = p["muted_text"]
-        self.empty_hint.setStyleSheet("color: %s; background: transparent;" % p["muted_text"])
-        self.table.verticalHeader().setDefaultSectionSize(40)
-        self.table.horizontalHeader().setFixedHeight(38)
+        self.primary_color = p["primary"]
+        self._restyle_rail()
+        self._restyle_chrome()
+        self.table.verticalHeader().setDefaultSectionSize(theme.metrics()["row_h"])
+        self.table.horizontalHeader().setFixedHeight(34)
         icon = W.app_icon_path()
         if icon:
             self.setWindowIcon(QIcon(icon))
         if refresh:
             self.refresh()
         self.update()
+
+    def _restyle_chrome(self):
+        """主题切换时给 Python 生成的图标换色（QSS 只能管颜色，管不到 svg 路径）。"""
+        p = theme.palette(self._theme_index)
+        self.btn_more.setIcon(QIcon(theme.icon("more", p["text_soft"], 18)))
+        self.btn_group_add.setIcon(QIcon(theme.icon("plus", p["muted_text"], 15)))
+        self.btn_add.setIcon(QIcon(theme.icon("plus", p["on_primary"], 15, 2.0)))
+        self.more_menu.setStyleSheet(theme.build_stylesheet(self._theme_index, "dialog"))
+        self._sync_privacy_button()
 
     def schedule_refresh(self, *_args):
         self._refresh_timer.start()
@@ -487,24 +738,31 @@ class MainWindow(QMainWindow):
     def refresh(self):
         keyword = self.search.text() if hasattr(self, "search") else ""
         self._sync_group_filter()
-        group = self._current_group()
+        # 侧栏收起时忽略残留的分组选择，始终显示全部短语
+        group = self._current_group() if self.groups_visible() else None
         items = self.store.search(keyword, group)
+        enabled_filter = getattr(self, "_enabled_filter", None)
+        if enabled_filter is not None:
+            items = [p for p in items if bool(p["enabled"]) == enabled_filter]
         selected_ids = {p["id"] for p in self.selected_phrases()}
         current = self.selected_phrase()
         current_id = current["id"] if current else None
         disabled_color = getattr(self, "disabled_color", theme.palette(0)["disabled"])
         hide_text = self.text_hidden()
         muted_color = getattr(self, "muted_color", theme.palette(0)["muted_text"])
+        p = theme.palette(getattr(self, "_theme_index", 1))
         self.table.setUpdatesEnabled(False)
         self.table.clearContents()
         self.table.setRowCount(len(items))
         for row, phrase in enumerate(items):
-            name_item = QTableWidgetItem(phrase["name"])
+            name_item = QTableWidgetItem(phrase["name"] or "（未命名）")
             name_item.setData(Qt.UserRole, phrase["id"])
             name_font = QFont(name_item.font())
             name_font.setBold(True)
             name_item.setFont(name_font)
-            group_item = QTableWidgetItem(phrase.get("group") or "")
+            if not phrase["name"]:
+                name_item.setForeground(QBrush(QColor(muted_color)))
+            group_item = QTableWidgetItem(phrase.get("group") or "未分组")
             hk_item = QTableWidgetItem(W.hotkey_text(phrase["hotkeyMods"], phrase["hotkeyVk"]))
             text = phrase["text"].replace("\r\n", " / ").replace("\n", " / ")
             if hide_text:
@@ -517,27 +775,40 @@ class MainWindow(QMainWindow):
             if not phrase["enabled"]:
                 for it in (name_item, group_item, hk_item, text_item):
                     it.setForeground(QBrush(QColor(disabled_color)))
+            if phrase.get("group"):
+                group_item.setForeground(QBrush(QColor(p["text_soft"])))
+            else:
+                group_item.setForeground(QBrush(QColor(muted_color)))
+            if not phrase["enabled"]:
+                group_item.setForeground(QBrush(QColor(disabled_color)))
             self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, group_item)
             self.table.setItem(row, 2, hk_item)
             self.table.setItem(row, 3, text_item)
         # 视图处于筛选状态（关键词或分组）时顺序只对子集有意义，关闭拖拽排序
-        filtered = bool(keyword.strip()) or group is not None
+        filtered = bool(keyword.strip()) or group is not None or enabled_filter is not None
         self.table.setDragEnabled(not filtered and len(items) > 1)
-        self.tip_drag.setVisible(not filtered)
+        self.tip_drag.setVisible(not filtered and len(items) > 1)
         self.table.setUpdatesEnabled(True)
         self._restore_selection(selected_ids, current_id)
         self._update_buttons()
-        # 空状态与统计
+        # 空状态
         if not items and group is not None and not keyword.strip():
             if group:
-                self.empty_hint.setText("分组「%s」还没有短语\n在列表中选中后用右键「移动到分组」放进来" % group)
+                self.empty_title.setText("分组「%s」还是空的" % group)
+                self.empty_body.setText("在列表中选中短语后，右键「移动到分组」即可放进来")
             else:
-                self.empty_hint.setText("所有短语都已分组")
-        elif filtered:
-            self.empty_hint.setText("没有匹配的短语\n换个关键词或分组试试")
+                self.empty_title.setText("所有短语都已分组")
+                self.empty_body.setText("选择左侧某个分组查看内容")
+        elif keyword.strip():
+            self.empty_title.setText("没有匹配的短语")
+            self.empty_body.setText("换个关键词，或清空搜索查看全部")
+        elif enabled_filter is not None:
+            self.empty_title.setText("这个状态下没有短语")
+            self.empty_body.setText("切回「全部」查看所有记录")
         else:
-            self.empty_hint.setText("还没有短语\n点击右上角「新建短语」开始添加")
+            self.empty_title.setText("还没有短语")
+            self.empty_body.setText("点击右上角「新建短语」开始记录")
         self._sync_empty_hint()
         total = len(self.store.phrases)
         enabled = sum(1 for ph in self.store.phrases if ph["enabled"])
@@ -545,7 +816,8 @@ class MainWindow(QMainWindow):
             self.lbl_page_sub.setText("分组「%s」· 共 %d 条短语" % (group or "未分组", len(items)))
         else:
             self.lbl_page_sub.setText("共 %d 条短语 · %d 条已启用" % (total, enabled))
-        self.lbl_stats.setText("共 %d 条 · 启用 %d 条" % (total, enabled))
+        disabled = total - enabled
+        self.lbl_stats.setText("共 %d · 启用 %d · 停用 %d" % (total, enabled, disabled))
 
     def _restore_selection(self, selected_ids, current_id):
         if not selected_ids:
@@ -571,13 +843,21 @@ class MainWindow(QMainWindow):
         show = self.table.rowCount() == 0
         if show:
             vp = self.table.viewport()
-            self.empty_hint.resize(vp.size())
-            self.empty_hint.move(0, 0)
-        self.empty_hint.setVisible(show)
+            # 整组（图标 44 + 间距 12 + 标题 22 + 间距 4 + 说明 20 = 102）按视觉中心居中
+            block = 102
+            top = max(20, (vp.height() - block) // 2)
+            self.empty_glyph.setGeometry((vp.width() - 44) // 2, top, 44, 44)
+            self.empty_glyph.setPixmap(QIcon(theme.icon(
+                "library", theme.palette(getattr(self, "_theme_index", 1))["primary"], 22
+            )).pixmap(22, 22))
+            self.empty_title.setGeometry(0, top + 56, vp.width(), 22)
+            self.empty_body.setGeometry(0, top + 82, vp.width(), 20)
+        for w in (self.empty_glyph, self.empty_title, self.empty_body):
+            w.setVisible(show)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "empty_hint"):
+        if hasattr(self, "empty_title"):
             self._sync_empty_hint()
 
     def _update_buttons(self):
@@ -610,7 +890,7 @@ class MainWindow(QMainWindow):
     def _persist_widths(self):
         try:
             self.store.save()
-        except StoreError:
+        except Exception:
             pass
 
     def restore_column_widths(self):
@@ -647,17 +927,20 @@ class MainWindow(QMainWindow):
         self.group_list.blockSignals(True)
         try:
             self.group_list.clear()
-            all_item = QListWidgetItem("全部短语 · %d" % len(self.store.phrases))
+            all_item = QListWidgetItem("全部短语")
             all_item.setData(Qt.UserRole, None)
+            all_item.setData(Qt.UserRole + 1, len(self.store.phrases))
             all_item.setFlags(selectable)
             self.group_list.addItem(all_item)
             for group in groups:
-                item = QListWidgetItem("%s · %d" % (group, counts.get(group, 0)))
+                item = QListWidgetItem(group)
                 item.setData(Qt.UserRole, group)
+                item.setData(Qt.UserRole + 1, counts.get(group, 0))
                 self.group_list.addItem(item)
             if counts.get(""):
-                item = QListWidgetItem("未分组 · %d" % counts[""])
+                item = QListWidgetItem("未分组")
                 item.setData(Qt.UserRole, "")
+                item.setData(Qt.UserRole + 1, counts[""])
                 item.setFlags(selectable)
                 self.group_list.addItem(item)
             match = None
@@ -667,10 +950,8 @@ class MainWindow(QMainWindow):
                 if (None if value is None else str(value)) == current:
                     match = candidate
                     break
-            if match is not None:
-                self.group_list.setCurrentItem(match)
-            else:
-                self.group_list.setCurrentRow(0)
+            self.group_list.setCurrentItem(match if match is not None
+                                           else self.group_list.item(0))
         finally:
             self.group_list.blockSignals(False)
 
@@ -768,6 +1049,9 @@ class MainWindow(QMainWindow):
             self.nav_pause.blockSignals(True)
             self.nav_pause.setChecked(paused)
             self.nav_pause.blockSignals(False)
+            self._restyle_rail()
+            self.nav_pause.setToolTip("快捷键已暂停，点击恢复"
+                                     if paused else "暂停全部快捷键（快捷键输入不会被触发）")
         self.status.showMessage("快捷键已暂停" if paused else "快捷键已恢复")
 
     def set_panel_checked(self, checked):
@@ -778,6 +1062,7 @@ class MainWindow(QMainWindow):
             self.nav_panel.blockSignals(True)
             self.nav_panel.setChecked(checked)
             self.nav_panel.blockSignals(False)
+            self._restyle_rail()
 
     def closeEvent(self, event):
         # 与 3.2 行为一致：关闭主窗口只隐藏，程序继续在托盘运行
