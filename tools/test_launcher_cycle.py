@@ -5,8 +5,11 @@
 is still running") → 整个进程无声退出（托盘图标消失、无 WER 崩溃报告）。
 修法：closeEvent 把仍在运行的 worker 摘出父子关系，由 finished 信号回收。
 """
+import gc
 import os
+import shutil
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -48,6 +51,67 @@ class NoIndex(SlowIndex):
         return []
 
 
+def _wait_thread(app, getter, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline and getter() is not None:
+        app.processEvents()
+        time.sleep(0.002)
+    return getter() is None
+
+
+def test_fileindex_threads(app):
+    """高频扫描/聚批/监听重启：旧版在自定义信号回调里删线程，长跑会 qFatal。"""
+    from quicktext.filedb import FileDB
+    from quicktext.fileindex import FileIndex, _live_threads, _orphan_threads
+
+    tmp = tempfile.mkdtemp(prefix="qt_thread_life_")
+    try:
+        target = os.path.join(tmp, "target.txt")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        idx = FileIndex(path=os.path.join(tmp, "files.db"), roots=[tmp])
+        idx._ready = True
+        idx._db = FileDB(idx.db_path)
+
+        for i in range(120):
+            action = "added" if i % 2 == 0 else "removed"
+            idx._pending_changes.append((action, target))
+            idx._flush_changes()
+            assert _wait_thread(app, lambda: idx._flush_thread), "聚批线程未回收"
+            if i % 10 == 0:
+                gc.collect()
+        print("PASS: 120 轮聚批写库，线程均正常回收")
+
+        for i in range(20):
+            assert idx.start_scan([tmp]), "扫描线程应启动"
+            assert _wait_thread(app, lambda: idx._scan_thread), "扫描线程未回收"
+            gc.collect()
+        assert not idx.scanning, "扫描状态未复位"
+        print("PASS: 20 轮全量扫描，线程均正常回收")
+
+        a = os.path.join(tmp, "watch_a")
+        b = os.path.join(tmp, "watch_b")
+        os.makedirs(a, exist_ok=True)
+        os.makedirs(b, exist_ok=True)
+        idx.set_roots([a])
+        idx.start_watch()
+        first = idx._watcher
+        for i in range(10):
+            idx.set_roots([b if i % 2 else a])
+            idx.start_watch()
+            assert idx._watcher is not first or i == 0
+            first = idx._watcher
+            gc.collect()
+        idx.stop()
+        app.processEvents()
+        gc.collect()
+        assert not _orphan_threads, "孤儿线程未清空"
+        assert not any(t.isRunning() for t in _live_threads), "仍有运行中的线程被保留"
+        print("PASS: 10 轮监听重启与退出收尾，无运行中线程残留")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     app = QApplication(sys.argv)
     store = type("S", (), {"settings": {}, "schedule_save": lambda self: None})()
@@ -78,6 +142,8 @@ def main():
 
     assert not L._orphan_workers, "孤儿线程未清空：%r" % L._orphan_workers
     print("PASS: 反复开合速搜 6 次，进程存活且无线程泄漏")
+
+    test_fileindex_threads(app)
 
 
 if __name__ == "__main__":

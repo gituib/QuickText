@@ -1,7 +1,7 @@
 """主窗口。
 
 信息架构（v2）：
-    最左 · 图标导航条（rail）：短语库 / 速搜 / 悬浮面板 —— 全局入口，图标+文字竖排
+    最左 · 图标导航条（rail）：短语库 / 速搜 —— 全局入口，图标+文字竖排
     左侧 · 分组侧栏（sidebar）：当前视图内的分组筛选，仅短语库需要
     顶部 · 命令栏（topbar）：页面标题与计数 · 搜索 · 显示内容开关 · 更多 · 新建
     主体 · 卡片列表：一屏完成浏览、选择、拖拽排序
@@ -132,7 +132,6 @@ class MainWindow(QMainWindow):
     optionsRequested = Signal()
     launcherRequested = Signal()
     pauseRequested = Signal()
-    floatingPanelRequested = Signal(bool)
     quitRequested = Signal()
     enableRequested = Signal(bool)
     copyRequested = Signal(str)
@@ -142,7 +141,6 @@ class MainWindow(QMainWindow):
     groupDeleteRequested = Signal(str)
     groupOrderRequested = Signal(list)
     phrasesMoveRequested = Signal(list, str)
-    privacyChanged = Signal(bool)
 
     def __init__(self, store):
         super().__init__()
@@ -226,13 +224,6 @@ class MainWindow(QMainWindow):
         self.nav_launcher.clicked.connect(lambda: self.launcherRequested.emit())
         lay.addWidget(self.nav_launcher, 0, Qt.AlignHCenter)
 
-        self.nav_panel = self._rail_item("panel", "悬浮面板", p["rail_text"], checkable=True)
-        self.nav_panel.setToolTip("把常用短语钉在屏幕边上")
-        self.nav_panel.setChecked(bool(self.store.settings.get("showFloatingPanel", False)))
-        self.nav_panel.clicked.connect(
-            lambda checked=False: self.floatingPanelRequested.emit(bool(checked)))
-        lay.addWidget(self.nav_panel, 0, Qt.AlignHCenter)
-
         lay.addStretch(1)
 
         # 分组侧栏的开关：收起时不占宽度，需要时才从导航条展开。
@@ -265,7 +256,7 @@ class MainWindow(QMainWindow):
         btn.setObjectName("railItem")
         btn.setCheckable(checkable)
         btn.setCursor(Qt.PointingHandCursor)
-        # 60px 宽：12px 四字（“悬浮面板”48px）两侧各留 6px，避免贴边换行
+        # 60px 宽：12px 三字（“短语库”36px）仍有充足余量，避免贴边换行
         btn.setFixedSize(60, 52)
         btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         btn.setIcon(QIcon(theme.icon(icon_name, color, 20)))
@@ -277,7 +268,7 @@ class MainWindow(QMainWindow):
 
     def _restyle_rail(self):
         p = theme.palette(self._theme_index)
-        for btn in (self.nav_library, self.nav_launcher, self.nav_panel,
+        for btn in (self.nav_library, self.nav_launcher,
                     self.nav_groups, self.nav_pause, self.nav_settings):
             if btn is None:
                 continue
@@ -621,7 +612,6 @@ class MainWindow(QMainWindow):
         self.store.settings["hidePhraseText"] = not self.text_hidden()
         self._sync_privacy_button()
         self.refresh()
-        self.privacyChanged.emit(self.text_hidden())
         try:
             self.store.save()
         except Exception:
@@ -671,12 +661,6 @@ class MainWindow(QMainWindow):
 
         m_view = bar.addMenu("查看(&V)")
         # QAction.triggered 只带一个 bool，直接连接 Signal(bool).emit 会因缺少实参而报错
-        self.act_panel = _action(
-            self, "悬浮面板(&F)",
-            lambda checked=False: self.floatingPanelRequested.emit(bool(checked)),
-            checkable=True,
-            checked=bool(self.store.settings.get("showFloatingPanel", False)))
-        m_view.addAction(self.act_panel)
         self.act_groups = _action(
             self, "分组侧栏(&G)",
             lambda checked=False: self.set_groups_visible(bool(checked)),
@@ -1053,16 +1037,6 @@ class MainWindow(QMainWindow):
             self.nav_pause.setToolTip("快捷键已暂停，点击恢复"
                                      if paused else "暂停全部快捷键（快捷键输入不会被触发）")
         self.status.showMessage("快捷键已暂停" if paused else "快捷键已恢复")
-
-    def set_panel_checked(self, checked):
-        self.act_panel.blockSignals(True)
-        self.act_panel.setChecked(checked)
-        self.act_panel.blockSignals(False)
-        if hasattr(self, "nav_panel"):
-            self.nav_panel.blockSignals(True)
-            self.nav_panel.setChecked(checked)
-            self.nav_panel.blockSignals(False)
-            self._restyle_rail()
 
     def closeEvent(self, event):
         # 与 3.2 行为一致：关闭主窗口只隐藏，程序继续在托盘运行

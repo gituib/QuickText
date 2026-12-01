@@ -15,8 +15,7 @@ v2 相对 v1 的变化：
 - 组件骨架重做：顶部命令栏、图标导航条、卡片式列表、分段控件、开关、行内标签。
 
 对外函数：
-    build_stylesheet(theme_index, scope)   主窗口 / 对话框 / 选择器 / 悬浮面板
-    floating_stylesheet(theme_index)       悬浮面板（合并多段样式）
+    build_stylesheet(theme_index, scope)   主窗口 / 对话框 / 选择器 / 速搜
     card_stylesheet(theme_index)           无边框圆角窗口补充样式
     palette(theme_index)                   供 Python 代码取色的字典
     metrics()                              尺度令牌（与主题无关）
@@ -58,8 +57,6 @@ _PATHS = {
     "library": "<rect x='3.5' y='4.5' width='17' height='15' rx='3'/>"
                "<path d='M3.5 9.5h17'/><path d='M9 9.5v10'/>",
     "search": "<circle cx='10.5' cy='10.5' r='6.2'/><path d='M15.2 15.2L20 20'/>",
-    "panel": "<rect x='3' y='4.5' width='18' height='15' rx='3'/>"
-             "<path d='M14.5 4.5v15'/>",
     "settings": "<circle cx='12' cy='12' r='3.1'/>"
                 "<path d='M12 3.2v2.1M12 18.7v2.1M4.8 12H2.7M21.3 12h-2.1"
                 "M6.9 6.9L5.4 5.4M18.6 18.6l-1.5-1.5M17.1 6.9l1.5-1.5M5.4 18.6l1.5-1.5'/>",
@@ -812,105 +809,6 @@ QListWidget#pickerList::item:selected {{ background: {c['selected']};
 """ + _SCROLLBAR.format(**c)
 
 
-# ---------------------------------------------------------------- 悬浮面板
-def _floating_qss(c):
-    check = _check(c)
-    search = _search(c, 12)
-    m = METRICS
-    return f"""
-QWidget#floatingPanel {{ background: transparent; border: none; }}
-QFrame#panelCard {{ background: {c['surface']}; border: 1px solid {c['border_strong']};
-    border-radius: 14px; }}
-QWidget#floatingHeader {{ background: {c['surface']}; border: none;
-    border-top-left-radius: 13px; border-top-right-radius: 13px;
-    border-bottom: 1px solid {c['border']}; }}
-QLabel#floatingTitle {{ color: {c['text']}; font-weight: 700; font-size: 14px;
-    background: transparent; }}
-QLabel#statusText {{ color: {c['chip_text']}; background: {c['chip_bg']};
-    border: 1px solid {c['chip_border']}; border-radius: 6px; padding: 1px 7px;
-    font-size: 10px; font-weight: 500; }}
-QWidget#floatingBody {{ background: {c['surface']}; border: none;
-    border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }}
-QScrollArea#phraseScroll, QWidget#phraseViewport, QWidget#listHost {{
-    background: {c['surface']}; border: none; }}
-QFrame#phraseRow {{ background: {c['surface']}; border: 1px solid {c['border']};
-    border-radius: 9px; }}
-QFrame#phraseRow:hover {{ background: {c['row_hover']}; border-color: {c['border_strong']}; }}
-QFrame#phraseRow[current="true"] {{ background: {c['selected']};
-    border-color: {c['primary']}; }}
-QFrame#phraseRow[current="true"] QLabel#phraseText {{ color: {c['selected_text']}; }}
-QFrame#rowAccent {{ background: {c['primary']}; border: none;
-    border-top-left-radius: 8px; border-bottom-left-radius: 8px; }}
-QLabel#phraseText {{ color: {c['text']}; background: transparent; border: none; }}
-QLabel#rowTag {{ color: {c['tag_text']}; background: {c['tag_bg']};
-    border: 1px solid {c['border']}; border-radius: 5px; padding: 0px 5px;
-    font-size: 10px; font-weight: 500; }}
-QPushButton#rowAction {{ color: {c['text_soft']}; background: transparent;
-    border: 1px solid {c['border']}; border-radius: 6px; padding: 2px 4px;
-    min-height: 20px; max-height: 24px; font-size: 11px; font-weight: 500; }}
-QPushButton#rowAction:hover {{ background: {c['selected']}; border-color: {c['primary']};
-    color: {c['selected_text']}; }}
-QPushButton#rowAction:pressed {{ background: {c['pressed_bg']}; }}
-QPushButton#rowType {{ color: {c['on_primary']}; background: {c['primary']};
-    border: 1px solid {c['primary']}; border-radius: 6px; padding: 2px 4px;
-    min-height: 20px; max-height: 24px; font-size: 11px; font-weight: 700; }}
-QPushButton#rowType:hover {{ background: {c['primary_hover']}; border-color: {c['primary_hover']}; }}
-QPushButton#rowType:pressed {{ background: {c['primary_pressed']}; }}
-QLineEdit#search {{ background: {c['surface_alt']}; color: {c['text']};
-    border: 1px solid {c['border']}; border-radius: {m['radius_md']}px;
-    padding: 0 10px 0 32px; min-height: 28px; font-size: 12px;
-    background-image: url("{search}"); background-repeat: no-repeat;
-    background-position: left center;
-    selection-background-color: {c['selected']}; selection-color: {c['selected_text']}; }}
-QLineEdit#search:focus {{ background: {c['surface']}; border: 1px solid {c['primary']}; }}
-QPushButton#primaryPause {{ background: {c['surface']}; color: {c['text_soft']};
-    border: 1px solid {c['border_strong']}; border-radius: 7px; padding: 4px 10px;
-    text-align: center; font-weight: 500; font-size: 12px; }}
-QPushButton#primaryPause:hover {{ background: {c['hover_tint']}; border-color: {c['primary']};
-    color: {c['text']}; }}
-QPushButton#primaryPause:pressed {{ background: {c['pressed_bg']}; }}
-QPushButton#primaryPause[paused="true"] {{ background: {c['warn']}; color: #FFFFFF;
-    border-color: {c['warn']}; }}
-QPushButton#primaryPause[paused="true"]:hover {{ background: {c['warn']};
-    color: #FFFFFF; }}
-QPushButton#titleAction {{ color: {c['title_action_text']}; border: none; border-radius: 6px;
-    font-size: 13px; font-weight: 500; background: {c['title_action_bg']}; }}
-QToolButton#titleAction {{ color: {c['title_action_text']}; border: none; border-radius: 6px;
-    font-size: 14px; font-weight: 500; background: {c['title_action_bg']}; padding: 0px; }}
-QToolButton#titleAction:hover {{ background: {c['title_action_hover']}; }}
-QToolButton#titleAction:pressed {{ background: {c['title_action_checked']}; }}
-QToolButton#titleAction:checked {{ background: {c['title_action_checked']}; }}
-QPushButton#titleAction:hover {{ background: {c['title_action_hover']}; }}
-QPushButton#titleAction:pressed {{ background: {c['title_action_checked']}; }}
-QPushButton#titleAction:checked {{ background: {c['title_action_checked']}; }}
-
-QFrame#settingsPopup {{ background: {c['surface']}; border: 1px solid {c['border_strong']};
-    border-radius: 12px; }}
-QFrame#settingsPopup QLabel {{ color: {c['text']}; background: transparent; }}
-QFrame#settingsPopup QCheckBox {{ color: {c['text']}; background: transparent; spacing: 8px; }}
-QFrame#settingsPopup QCheckBox::indicator {{ width: 16px; height: 16px;
-    border: 1px solid {c['border_strong']}; border-radius: 5px; background: {c['surface']}; }}
-QFrame#settingsPopup QCheckBox::indicator:hover {{ border-color: {c['primary']}; }}
-QFrame#settingsPopup QCheckBox::indicator:checked {{ background: {c['primary']};
-    border-color: {c['primary']}; image: url({check}); }}
-QFrame#settingsPopup QSpinBox {{ background: {c['surface_alt']}; color: {c['text']};
-    border: 1px solid {c['border']}; border-radius: 6px; padding: 2px 6px; min-width: 52px; }}
-QFrame#settingsPopup QSpinBox:focus {{ border-color: {c['primary']}; }}
-QFrame#settingsPopup QSpinBox::up-button, QFrame#settingsPopup QSpinBox::down-button {{
-    width: 0px; border: none; background: transparent; }}
-QFrame#settingsPopup QSpinBox::up-arrow, QFrame#settingsPopup QSpinBox::down-arrow {{
-    width: 0px; height: 0px; }}
-QFrame#settingsPopup QSlider::groove:horizontal {{ height: 4px; background: {c['muted']};
-    border-radius: 2px; }}
-QFrame#settingsPopup QSlider::sub-page:horizontal {{ background: {c['primary']};
-    border-radius: 2px; }}
-QFrame#settingsPopup QSlider::handle:horizontal {{ background: {c['primary']}; width: 14px;
-    margin: -5px 0; border-radius: 7px; }}
-QFrame#settingsPopup QSlider::handle:horizontal:hover {{ background: {c['primary_hover']}; }}
-QLabel#settingsLabel {{ color: {c['text_soft']}; font-weight: 700; font-size: 12px; }}
-"""
-
-
 # ---------------------------------------------------------------- 速搜（应用与文件）
 def _launcher_qss(c):
     check = _check(c)
@@ -983,18 +881,10 @@ def build_stylesheet(theme_index: int, scope: str = "main") -> str:
         parts.append(_picker_qss(c))
     if scope in ("launcher", "all"):
         parts.append(_launcher_qss(c))
-    if scope in ("floating", "all"):
-        parts.append(_floating_qss(c))
     # 托盘菜单、右键菜单与速启弹窗分属不同作用域，QMenu 规则需各自带上
     if scope in ("main", "dialog", "launcher", "all"):
         parts.append(_menu_qss(c))
     return "\n".join(parts)
-
-
-# 浮动面板复用主窗口的基础与滚动条样式，面板专属规则必须排在最后才不被覆盖
-def floating_stylesheet(theme_index: int) -> str:
-    c = _resolve(theme_index)
-    return "\n".join([_main_qss(c), _titlebar_qss(c), _floating_qss(c)])
 
 
 def _card_qss(c):

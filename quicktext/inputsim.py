@@ -325,12 +325,12 @@ def _is_tool_host(hwnd: int, pid: int = 0) -> bool:
         kernel32.CloseHandle(handle)
 
 
-# 前台窗口判定缓存：轮询定时器每 300ms 触发一次，窗口未变化时省去开进程等系统调用
+# 前台窗口判定缓存：窗口未变化时省去开进程等系统调用
 _fg_cache = (0, 0, False, False)   # hwnd, pid, is_shell, is_host
 
 
 def last_tracked_foreign_window(exclude_pids=()) -> int:
-    """返回最近一次属于其他普通程序的前台窗口（用于选择器/面板关闭后回填文本）。"""
+    """返回当前属于其他普通程序的前台窗口（用于选择器/速搜关闭后回填文本）。"""
     global _fg_cache
     hwnd = foreground_window()
     if not hwnd:

@@ -24,17 +24,15 @@ def _pinyin_module():
 
 SAVE_DELAY = 700          # 连续使用时的写盘合并窗口（毫秒）
 
+# 已移除的悬浮面板设置：读取旧数据时直接忽略，下次保存即自动清理
+RETIRED_SETTINGS = (
+    "showFloatingPanel", "floatingPanelHeight", "floatingPanelOpacity",
+    "floatingPanelShowCopy", "floatingPanelShowType", "floatingPanelSnapToEdge",
+    "floatingPanelTextLines", "floatingPanelWidth", "floatingPanelX", "floatingPanelY",
+)
+
 DEFAULT_SETTINGS = {
     "inputMode": 2,            # 0 = 逐字输入，1 = 剪贴板粘贴，2 = 自动（长文本用粘贴）
-    "floatingPanelHeight": 420,
-    "floatingPanelOpacity": 97,
-    "floatingPanelShowCopy": True,
-    "floatingPanelShowType": True,
-    "floatingPanelSnapToEdge": True,
-    "floatingPanelTextLines": 2,
-    "floatingPanelWidth": 320,
-    "floatingPanelX": 0,
-    "floatingPanelY": 0,
     "pickerMods": MOD_CONTROL,
     "pickerRecentFirst": True,
     "pickerVk": 0x52,          # Ctrl+R 打开选择器
@@ -46,7 +44,6 @@ DEFAULT_SETTINGS = {
     "launcherFilter": "all",   # 速搜上次使用的类型筛选
     "fileSearchRoots": [],     # 速搜的文件搜索目录，空列表表示扫描全部本地固定盘
     "fileSearchNetwork": False,  # 是否把映射的网络盘纳入全盘索引
-    "showFloatingPanel": False,
     "showMods": 0,
     "showVk": 0,               # 未设置则使用托盘菜单
     "startMinimized": False,
@@ -55,7 +52,7 @@ DEFAULT_SETTINGS = {
     "columnWidths": [150, 110, 110],
     "groupOrder": [],          # 手动调整的分组顺序，未列出的分组按名称排在后面
     "extraGroups": [],         # 已创建但还没有短语的空分组
-    "hidePhraseText": True,    # 短语正文在界面上遮挡显示（表格/选择器/悬浮面板）
+    "hidePhraseText": True,    # 短语正文在界面上遮挡显示（表格/选择器）
     "groupSidebar": False,     # 分组侧栏默认收起，按需在导航条展开
 }
 
@@ -164,6 +161,8 @@ class PhraseStore:
         self.settings = dict(DEFAULT_SETTINGS)
         if isinstance(settings, dict):
             for key, value in settings.items():
+                if key in RETIRED_SETTINGS:
+                    continue
                 self.settings[key] = value
 
     def load(self):

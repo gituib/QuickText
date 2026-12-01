@@ -61,17 +61,9 @@ def picker_dialog():
     dlg.close()
 
 
-def panel():
-    ctl.toggle_panel(True)
-    app.processEvents()
-    ctl.floating.grab().save(os.path.join(shots, 'panel.png'))
-    ctl.toggle_panel(False)
-
-
 QTimer.singleShot(600, grab)
 QTimer.singleShot(900, add_dialog)
 QTimer.singleShot(1200, settings_dialog)
 QTimer.singleShot(1500, picker_dialog)
-QTimer.singleShot(1800, panel)
-QTimer.singleShot(2300, lambda: (ctl.quit(), app.quit()))
+QTimer.singleShot(2000, lambda: (ctl.quit(), app.quit()))
 print('exit', app.exec())

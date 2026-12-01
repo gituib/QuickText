@@ -37,6 +37,24 @@ def _write_crash(source, text):
         pass
 
 
+def _live_thread_report():
+    """QThread 致命错误时列出仍存活的线程，便于定位是哪一类线程被提前析构。"""
+    import gc
+    from PySide6.QtCore import QThread
+    lines = []
+    seen = set()
+    for obj in gc.get_objects():
+        try:
+            if not isinstance(obj, QThread) or id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            lines.append("%s objectName=%r running=%s" % (
+                type(obj).__name__, obj.objectName(), obj.isRunning()))
+        except Exception:
+            continue
+    return "\n".join(lines) or "(无存活 QThread 对象)"
+
+
 def _install_crash_handlers():
     """安装三层崩溃捕获：sys.excepthook + Qt 消息处理器 + QApplication aboutToQuit。
 
@@ -69,6 +87,8 @@ def _install_crash_handlers():
         # Fatal 消息也写入后再走默认行为（abort）
         if msg_type == QtMsgType.QtFatalMsg:
             _write_crash("QtFatal-abort", "进程即将终止")
+            if "QThread" in message:
+                _write_crash("QThread-alive", _live_thread_report())
 
     qInstallMessageHandler(_msg_handler)
 
