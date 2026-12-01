@@ -5,7 +5,7 @@ import tempfile
 os.environ['APPDATA'] = os.path.join(tempfile.gettempdir(), 'qt_profile_flow')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from quicktext import winapi as W
@@ -26,6 +26,16 @@ def close_dialogs():
     dlg = app.activeModalWidget()
     if dlg is not None:
         dlg.accept()
+
+
+def select_phrase(phrase_id):
+    table = ctl.window.table
+    for row in range(table.rowCount()):
+        item = table.item(row, 0)
+        if item is not None and item.data(Qt.UserRole) == phrase_id:
+            table.setCurrentCell(row, 0)
+            return True
+    return False
 
 
 def add_two():
@@ -89,7 +99,7 @@ def add_two():
 
     # 5) 修改第一条
     ctl.window.refresh()
-    ctl.window.select_phrase(ctl.store.phrases[0]['id'])
+    select_phrase(ctl.store.phrases[0]['id'])
 
     def fill5():
         dlg = app.activeModalWidget()
@@ -118,14 +128,14 @@ def add_two():
 
     # 8) 删除
     ctl.window.refresh()
-    ctl.window.select_phrase(ctl.store.phrases[-1]['id'])
+    select_phrase(ctl.store.phrases[-1]['id'])
     QTimer.singleShot(150, lambda: app.activeModalWidget().done(QMessageBox.Yes))
     ctl.delete_phrase()
     calls.append('after delete=%d' % len(ctl.store.phrases))
 
     # 9) 暂停
     ctl.set_paused(True)
-    calls.append('paused=%s panel=%s' % (ctl.paused, ctl.floating.paused))
+    calls.append('paused=%s' % ctl.paused)
     ctl.set_paused(False)
     calls.append('resumed=%s' % ctl.paused)
 

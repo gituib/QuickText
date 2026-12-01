@@ -1,4 +1,4 @@
-"""应用控制器：托盘、全局热键、选择器、悬浮面板与各对话框的协作。"""
+"""应用控制器：托盘、全局热键、选择器与各对话框的协作。"""
 import ctypes
 import json
 import os
@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QInputDialog, QMenu, Q
 from . import inputsim, theme, tokens, winapi as W
 from .appindex import AppIndex
 from .fileindex import FileIndex
-from .floating import FloatingPanel
 from .launcher import LauncherDialog
 from .mainwindow import MainWindow
 from .phrase_dialog import PhraseDialog
@@ -57,9 +56,7 @@ class AppController(QObject):
         self._picker = None
         self._launcher = None
         self._typing = False
-        self._last_foreign_hwnd = 0
         self._self_pids = {os.getpid(), os.getppid()}
-        self._floating = None
 
         icon = QIcon(W.app_icon_path()) if W.app_icon_path() else QIcon()
         self.window = MainWindow(self.store)
@@ -74,13 +71,6 @@ class AppController(QObject):
         self._build_tray(icon)
         self._build_ipc()
         self._wire()
-
-        # 持续记录“最近一个属于其它程序的前台窗口”：面板被点击后会自己抢到前台，
-        # 那时再取前台窗口已经来不及，所以必须提前留档。
-        self._tracker = QTimer(self)
-        self._tracker.setInterval(300)
-        self._tracker.timeout.connect(self._track_foreground)
-        self._tracker.start()
 
         self.hotkey_filter = HotkeyFilter(self)
         app.installNativeEventFilter(self.hotkey_filter)
@@ -105,9 +95,6 @@ class AppController(QObject):
             kept = "、".join(os.path.basename(p) for p in self.store.data_quarantined)
             QTimer.singleShot(300, lambda: self.notify(
                 "数据无法解密（可能更换了 Windows 账户），已原样保留为 " + kept + "，本次以空列表启动。", 8000))
-        if bool(self.store.settings.get("showFloatingPanel", False)):
-            self.floating.show()
-            self.window.set_panel_checked(True)
         if not bool(self.store.settings.get("startMinimized", False)):
             self.show_main()
 
@@ -118,10 +105,6 @@ class AppController(QObject):
         act_show.triggered.connect(self.show_main)
         menu.addAction(act_show)
         menu.addSeparator()
-        act_panel = QAction("悬浮面板", menu, checkable=True)
-        act_panel.setChecked(bool(self.store.settings.get("showFloatingPanel", False)))
-        act_panel.triggered.connect(self.toggle_panel)
-        menu.addAction(act_panel)
         act_launcher = QAction("速搜（应用与文件）", menu)
         act_launcher.triggered.connect(self.toggle_launcher)
         menu.addAction(act_launcher)
@@ -137,7 +120,7 @@ class AppController(QObject):
         self.tray.setToolTip(W.APP_TITLE)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
-        self.tray_actions = (act_panel, act_pause)
+        self.tray_actions = (act_pause,)
 
     def _build_ipc(self):
         """监听第二实例的唤醒请求，避免双开抢热键、互相覆盖数据。"""
@@ -168,7 +151,6 @@ class AppController(QObject):
         w.settingsRequested.connect(self.open_settings)
         w.optionsRequested.connect(self.open_settings)
         w.pauseRequested.connect(lambda: self.set_paused(not self.paused))
-        w.floatingPanelRequested.connect(self.toggle_panel)
         w.launcherRequested.connect(self.toggle_launcher)
         w.quitRequested.connect(self.quit)
         w.enableRequested.connect(self.set_selected_enabled)
@@ -179,30 +161,9 @@ class AppController(QObject):
         w.groupDeleteRequested.connect(self.delete_group)
         w.groupOrderRequested.connect(self.save_group_order)
         w.phrasesMoveRequested.connect(self.move_phrases_to_group)
-        w.privacyChanged.connect(self._on_privacy_changed)
         self.app_index.scan_finished.connect(self._on_scan_finished)
         self.file_index.scan_finished.connect(self._on_file_scan_finished)
         self.file_index.start_watch()
-
-    def _on_privacy_changed(self, _hidden):
-        """主窗口切换遮挡时，已创建的悬浮面板需要重绘正文。"""
-        if self._floating is not None:
-            self._floating.reload_phrases()
-
-    @property
-    def floating(self):
-        """悬浮面板按需创建：默认不显示时不必在启动阶段构建整套控件。"""
-        if self._floating is None:
-            self._floating = FloatingPanel(self.store, self.theme_index)
-            f = self._floating
-            f.typeRequested.connect(self.type_phrase_from_panel)
-            f.copyRequested.connect(self.copy_phrase_by_id)
-            f.editRequested.connect(self.edit_phrase_by_id)
-            f.toggleRequested.connect(self.toggle_phrase_by_id)
-            f.deleteRequested.connect(self.delete_phrase_by_id)
-            f.pausedChanged.connect(self._on_panel_pause)
-            f.settingsChanged.connect(self.window.refresh)
-        return self._floating
 
     # -------------------------------------------------------------- window
     def show_main(self):
@@ -407,11 +368,6 @@ class AppController(QObject):
         except Exception:
             return 0
 
-    def _track_foreground(self):
-        hwnd = self._foreign_foreground()
-        if hwnd:
-            self._last_foreign_hwnd = hwnd
-
     def _on_picker_closed(self, _result):
         self._picker = None
         hwnd = getattr(self, "_target_hwnd", 0)
@@ -423,37 +379,13 @@ class AppController(QObject):
         hwnd = getattr(self, "_target_hwnd", 0)
         QTimer.singleShot(160, lambda: self._do_type(text, mods, hwnd))
 
-    def type_phrase_from_panel(self, phrase_id):
-        """面板点击“输入”：先把焦点还给进入面板之前的那个窗口再输入。"""
-        hwnd = self._last_foreign_hwnd or self._foreign_foreground()
-        if hwnd and inputsim.restore_window(hwnd):
-            QTimer.singleShot(140, lambda: self.type_phrase_by_id(phrase_id))
-        else:
-            self.type_phrase_by_id(phrase_id)
-
     # --------------------------------------------------------------- menus
     def _refresh_all(self):
         self.window.refresh()
-        if self._floating is not None:
-            self._floating.reload_phrases()
-
-    def _phrase_by_id(self, phrase_id):
-        return next((p for p in self.store.phrases if p["id"] == phrase_id), None)
-
-    def _exec_modal(self, dialog):
-        """以主窗口为父的模态对话框会被置顶面板盖住，弹出期间临时取消置顶。"""
-        panel = self._floating
-        if panel is not None:
-            panel.set_always_on_top(False)
-        try:
-            return dialog.exec()
-        finally:
-            if panel is not None:
-                panel.set_always_on_top(True)
 
     def add_phrase(self):
         dialog = PhraseDialog(self.store, None, self.window, self.theme_index)
-        if self._exec_modal(dialog) == PhraseDialog.Accepted:
+        if dialog.exec() == PhraseDialog.Accepted:
             phrase = dialog.result_phrase()
             try:
                 self.store.add(phrase)
@@ -469,14 +401,9 @@ class AppController(QObject):
             return
         self._edit_phrase(current)
 
-    def edit_phrase_by_id(self, phrase_id):
-        phrase = self._phrase_by_id(phrase_id)
-        if phrase is not None:
-            self._edit_phrase(phrase)
-
     def _edit_phrase(self, current):
         dialog = PhraseDialog(self.store, current, self.window, self.theme_index)
-        if self._exec_modal(dialog) == PhraseDialog.Accepted:
+        if dialog.exec() == PhraseDialog.Accepted:
             phrase = dialog.result_phrase()
             self.store.replace(current["id"], phrase)
             self._refresh_all()
@@ -488,11 +415,6 @@ class AppController(QObject):
             self.notify("请先选择一个短语。")
             return
         self._delete_phrases(phrases)
-
-    def delete_phrase_by_id(self, phrase_id):
-        phrase = self._phrase_by_id(phrase_id)
-        if phrase is not None:
-            self._delete_phrases([phrase])
 
     def _delete_phrases(self, phrases):
         if len(phrases) == 1:
@@ -512,14 +434,6 @@ class AppController(QObject):
             self.notify("请先选择短语。")
             return
         if self.store.set_enabled(ids, enabled):
-            self._refresh_all()
-            self.reload_hotkeys()
-
-    def toggle_phrase_by_id(self, phrase_id):
-        phrase = self._phrase_by_id(phrase_id)
-        if phrase is None:
-            return
-        if self.store.set_enabled([phrase_id], not phrase["enabled"]):
             self._refresh_all()
             self.reload_hotkeys()
 
@@ -640,7 +554,7 @@ class AppController(QObject):
         old_network = bool(self.store.settings.get("fileSearchNetwork", False))
         dialog = SettingsDialog(self.store, self.theme_index, self.window,
                                 self.app_index, self.file_index)
-        if self._exec_modal(dialog) != SettingsDialog.Accepted:
+        if dialog.exec() != SettingsDialog.Accepted:
             return
         self.store.settings.update(dialog.settings)
         try:
@@ -700,10 +614,6 @@ class AppController(QObject):
             wanted = bool(self.store.settings.get("groupSidebar", False))
             if wanted != self.window.groups_visible():
                 self.window.set_groups_visible(wanted, persist=False)
-        if self._floating is not None:
-            self._floating.set_theme(self.theme_index)
-            self._floating.apply_settings()
-            self._floating.reload_phrases()
 
     def _restyle_open_dialogs(self):
         """对话框在构造时一次性套用样式，切主题需给已打开的实例重新下发。"""
@@ -720,36 +630,10 @@ class AppController(QObject):
             elif isinstance(widget, LauncherDialog):
                 widget.setStyleSheet(theme.build_stylesheet(idx, "launcher"))
 
-    # --------------------------------------------------------------- panel
-    def toggle_panel(self, checked=None):
-        visible = self.floating.isVisible()
-        if checked is None:
-            checked = not visible
-        # 先落设置，面板 hideEvent 的兜底写入就不会重复保存一次
-        self.store.settings["showFloatingPanel"] = bool(checked)
-        if checked:
-            self.floating.apply_settings()
-            self.floating.reload_phrases()
-            self.floating.show()
-            self.floating.raise_()
-        else:
-            self.floating.hide()
-        try:
-            self.store.save()
-        except StoreError:
-            pass
-        self.window.set_panel_checked(bool(checked))
-        self.tray_actions[0].setChecked(bool(checked))
-
-    def _on_panel_pause(self, paused):
-        self.set_paused(paused, from_panel=True)
-
-    def set_paused(self, paused, from_panel=False):
+    def set_paused(self, paused):
         self.paused = bool(paused)
         self.window.toggle_paused(self.paused)
-        self.tray_actions[1].setChecked(self.paused)
-        if not from_panel and self._floating is not None:
-            self._floating.set_paused(self.paused)
+        self.tray_actions[0].setChecked(self.paused)
 
     # --------------------------------------------------------------- misc
     def notify(self, message):

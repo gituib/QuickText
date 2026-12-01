@@ -70,8 +70,36 @@ begin
   Result := True;
 end;
 
-{ 程序常驻托盘 + 全局热键，卸载时往往仍在运行。Inno 的 CloseApplications 只在安装阶段生效， }
-{ 卸载阶段无法关闭应用，被占用的 QuickText.exe 会被删除失败并残留（需重启才清理，实际常被跳过）。 }
+{ 程序常驻托盘 + 全局热键，Inno 的 CloseApplications/Restart Manager 依赖 WM_CLOSE， }
+{ 无法可靠关闭这类无窗口应用，安装时会弹「无法自动关闭所有应用程序」并卡住。 }
+{ PrepareToInstall 在 CloseApplications 的文件占用检查之前执行：此处主动结束进程， }
+{ 后续检查便不再发现被占用的 QuickText.exe，从而避免该弹窗。 }
+{ /F /IM 按映像名匹配，onefile 的引导父进程与子进程都会被终止；进程不存在时忽略返回值。 }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  RC: Integer;
+begin
+  Result := '';
+  NeedsRestart := False;
+
+  { 先尝试常规关闭，给程序一个保存数据的机会（托盘程序通常无窗口，此步可能无效） }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM "{#MyAppExe}"', '', SW_HIDE,
+    ewWaitUntilTerminated, RC);
+  Sleep(300);
+
+  { 再强制结束，确保文件句柄释放 }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "{#MyAppExe}"', '', SW_HIDE,
+    ewWaitUntilTerminated, RC);
+  Sleep(300);
+
+  { 再补一次，覆盖 onefile 父进程退出后可能残留的子进程 }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "{#MyAppExe}"', '', SW_HIDE,
+    ewWaitUntilTerminated, RC);
+  Sleep(300);
+end;
+
+{ 程序常驻托盘 + 全局热键，卸载时往往仍在运行（安装阶段的同类问题由 PrepareToInstall 处理）。 }
+{ 卸载阶段 Inno 不会关闭应用，被占用的 QuickText.exe 会删除失败并残留（需重启才清理，实际常被跳过）。 }
 { 因此卸载开始前主动结束进程：/F /IM 按映像名匹配，onefile 的引导父进程与子进程都会被终止； }
 { 进程不存在时 taskkill 返回失败即可忽略。交互与静默卸载都会走到这里。 }
 function InitializeUninstall(): Boolean;
