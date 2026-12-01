@@ -22,3 +22,6 @@ quicktext/assets/*.svg
 # ---- 调试脚本产出的截图 ----
 tools/shots/
 .screenshots/.tmp/
+
+# ---- WorkBuddy 本地调试产物（截图/记忆）----
+.workbuddy/tmp_*.png

@@ -29,6 +29,23 @@ RESCAN_AFTER = 3600                # 秒：超过 1 小时再打开搜索时后�
 CHUNK = 20000                      # 后台线程每处理 N 条让出一次 GIL
 FLUSH_INTERVAL = 3000              # dirwatch 聚批写库间隔（毫秒）
 
+# stop() 超时后仍在运行的线程临时收容，由 finished 信号负责回收，
+# 绝不让运行中的 QThread 被 Python GC 析构（→ qFatal 杀进程）
+_orphan_threads = []
+
+
+def _adopt_orphan_thread(thread):
+    """把运行中的线程从父对象摘出来挂到模块级列表，等它跑完再 deleteLater。"""
+    thread.setParent(None)
+    _orphan_threads.append(thread)
+
+    def _cleanup():
+        if thread in _orphan_threads:
+            _orphan_threads.remove(thread)
+        thread.deleteLater()
+
+    thread.finished.connect(_cleanup)
+
 # 这些目录几乎不会放用户想找的文件，跳过它们可显著缩短全盘扫描时间
 SKIP_DIRS = {
     "appdata", "windows", "programdata", "$recycle.bin", "system volume information",
@@ -201,7 +218,8 @@ class _ScanThread(QThread):
             ok = False
         finally:
             db.close()
-            self.finished_scan.emit(ok, total)
+        # emit 放在 finally 之后：run() 主体已结束，回调里清理线程对象才安全
+        self.finished_scan.emit(ok, total)
 
 
 class _MigrateThread(QThread):
@@ -216,6 +234,7 @@ class _MigrateThread(QThread):
         self.db_path = db_path
 
     def run(self):
+        result = None                # (count, scanned_at) 成功 / None 失败
         try:
             with open(self.json_path, "r", encoding="utf-8-sig") as fh:
                 data = json.load(fh)
@@ -249,8 +268,13 @@ class _MigrateThread(QThread):
             db.set_meta("roots", json.dumps(roots_saved))
             count = db.count()
             db.close()
-            self.migrated.emit(count, scanned_at)
+            result = (count, scanned_at)
         except Exception:
+            result = None
+        # emit 放在 try/except 之后：run() 主体已结束，回调里清理线程对象才安全
+        if result is not None:
+            self.migrated.emit(result[0], result[1])
+        else:
             self.failed.emit()
 
 
@@ -258,6 +282,9 @@ class _FlushThread(QThread):
     """dirwatch 聚批落库：isfile/stat/拼音/写库全部离开主线程。
 
     一批一次事务，毫秒级；跑完后由主线程收 scan_finished。
+    done 信号必须在 run() 即将返回时才 emit——emit 是同步的，
+    回调里会立即清空 _flush_thread 并 deleteLater，如果此时 run() 还没结束，
+    QThread 对象被析构而线程仍在运行 → qFatal 直接杀进程。
     """
 
     done = Signal(int, int, int)                  # 新增, 删除, 总数
@@ -266,8 +293,10 @@ class _FlushThread(QThread):
         super().__init__(parent)
         self.changes = changes
         self.db_path = db_path
+        self._result = (0, 0, 0)              # 先算好，run 返回前再 emit
 
     def run(self):
+        added, removed, total = 0, 0, 0
         db = FileDB(self.db_path)
         try:
             add_entries, del_keys, mods = [], set(), []
@@ -301,11 +330,14 @@ class _FlushThread(QThread):
                 db.upsert_many(add_entries)              # 冲突时保留用户元数据
             if del_keys or mods or add_entries:
                 db.set_meta("scannedAt", int(time.time()))
-                self.done.emit(len(add_entries), len(del_keys), db.count())
+            added, removed, total = len(add_entries), len(del_keys), db.count()
         except Exception:
             pass
         finally:
             db.close()
+        # emit 放在 finally 之后：run() 主体已结束，回调里清理线程对象才安全
+        self._result = (added, removed, total)
+        self.done.emit(added, removed, total)
 
 
 # ---------------------------------------------------------------- 门面
@@ -643,19 +675,30 @@ class FileIndex(QObject):
         if self._watcher is not None:
             self._watcher.stop()
             self._watcher.wait(1500)
+            if self._watcher.isRunning():
+                _adopt_orphan_thread(self._watcher)
             self._watcher = None
         thread = self._migrate_thread
         if thread is not None and thread.isRunning():
             thread.wait(20000)
+            if thread.isRunning():
+                _adopt_orphan_thread(thread)
+            self._migrate_thread = None
         thread = self._scan_thread
         if thread is not None:
             thread.stop_soon()
             if thread.isRunning():
                 thread.wait(5000)
+                if thread.isRunning():
+                    _adopt_orphan_thread(thread)
+            self._scan_thread = None
         self.flush()
         thread = self._flush_thread
         if thread is not None and thread.isRunning():
             thread.wait(5000)
+            if thread.isRunning():
+                _adopt_orphan_thread(thread)
+            self._flush_thread = None
         if self._db is not None:
             self._db.close()
             self._db = None

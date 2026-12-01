@@ -6,8 +6,8 @@ from html import escape
 
 from PySide6.QtCore import (QEvent, QFileInfo, QPoint, QPointF, QProcess, QRectF,
                             QSize, Qt, QThread, QTimer, Signal)
-from PySide6.QtGui import (QColor, QCursor, QFont, QGuiApplication, QIcon,
-                           QPainter, QPixmap, QTextDocument, QTextOption)
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication,
+                           QIcon, QPainter, QPixmap, QTextDocument, QTextOption)
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileIconProvider,
                                QFrame, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMenu,
@@ -185,10 +185,12 @@ class _SearchWorker(QThread):
         self.keyword = keyword
 
     def run(self):
+        rows, app_count, file_count = [], 0, 0
         try:
             rows, app_count, file_count = self.owner._rows(self.keyword)
         except Exception:
             rows, app_count, file_count = [], 0, 0
+        # emit 放在 try/except 之后：run() 主体已结束，回调里清理线程对象才安全
         self.done.emit(self.generation, self.keyword, rows, app_count, file_count)
 
 
@@ -231,25 +233,55 @@ class _ResultDelegate(QStyledItemDelegate):
             icon.paint(painter, rect.adjusted(10, 8, -10, -8),
                        Qt.AlignLeft | Qt.AlignVCenter)
         text_left = rect.left() + 48
-        top = rect.top() + 5
+        avail = max(80, rect.width() - 58)
         name_html = index.data(Qt.UserRole + 2) or ""
         sub = index.data(Qt.UserRole + 3) or ""
-        doc = QTextDocument()
-        doc.setDefaultFont(QApplication.font())
-        doc.setHtml('<div style="font-size:13px;color:%s">%s</div>'
-                    % (palette.get("selected_text") if selected
-                       else palette.get("text"), name_html))
-        doc.setTextWidth(max(80, rect.width() - 58))
-        doc.drawContents(painter, QRectF(text_left, top, max(80, rect.width() - 58), 24))
+        name_color = palette.get("selected_text") if selected else palette.get("text")
+        # 名称行：QTextDocument 默认会自动换行，长文件名/置顶/别名后缀折出第二行时
+        # 会叠画到副标题区造成遮挡。这里禁用换行并裁剪到名称带（13px 实测高 17）。
+        # 注意：drawContents(painter, rect) 的 rect 是“文档坐标系”的裁剪区，内容始终
+        # 画在 painter 当前原点处；必须先 translate 到目标位置再无参 drawContents，
+        # 否则第二行起（rect.top()>0）裁剪区与文档内容交集为空，名称整行不可见。
+        font13 = painter.font()
+        font13.setPixelSize(13)
+        fm13 = QFontMetrics(font13)
+        plain = re.sub(r"<[^>]+>", "", name_html)
+        painter.save()
+        if fm13.horizontalAdvance(plain) > avail:
+            # 超长名：富文本无法直接省略号，降级为同字号纯文本 ElideRight，
+            # 牺牲命中着色换取可读性（完整名称在 toolTip 中）。
+            painter.setFont(font13)
+            painter.setPen(QColor(name_color))
+            painter.drawText(QRectF(text_left, rect.top() + 4, avail, 26),
+                             fm13.elidedText(plain, Qt.ElideRight, avail),
+                             QTextOption(Qt.AlignLeft | Qt.AlignVCenter))
+        else:
+            doc = QTextDocument()
+            doc.setDocumentMargin(0)
+            doc.setDefaultFont(QApplication.font())
+            doc.setHtml('<div style="font-size:13px;color:%s;">%s</div>'
+                        % (name_color, name_html))
+            option_doc = QTextOption()
+            option_doc.setWrapMode(QTextOption.NoWrap)
+            doc.setDefaultTextOption(option_doc)
+            doc.setTextWidth(avail)
+            painter.translate(text_left, rect.top() + 4)
+            painter.setClipRect(QRectF(0, 0, avail, 26))
+            doc.drawContents(painter)
+        painter.restore()
+        # 副标题：路径过长时用省略号截断，避免横着溢出压到行右侧
         painter.setPen(QColor(palette.get("muted_text")))
         font = painter.font()
         font.setPointSize(9)
         painter.setFont(font)
+        fm = QFontMetrics(font)
+        sub_shown = fm.elidedText(sub, Qt.ElideMiddle, avail)
         # PySide6 没有 drawText(x, y, w, h, QTextOption, str) 这个重载，
         # 必须传 QRectF + text + QTextOption，否则每画一行都会抛 TypeError。
         option_text = QTextOption(Qt.AlignLeft | Qt.AlignVCenter)
-        painter.drawText(QRectF(text_left, rect.top() + 29, rect.width() - 58, 18),
-                         sub, option_text)
+        option_text.setWrapMode(QTextOption.NoWrap)
+        painter.drawText(QRectF(text_left, rect.top() + 31, avail, 18),
+                         sub_shown, option_text)
         if selected:
             painter.fillRect(rect.adjusted(0, 0, 0, -rect.height() + 2),
                              QColor(self._accent))

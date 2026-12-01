@@ -20,6 +20,22 @@ NOISE_WORDS = ("readme", "帮助", "help", "更新", "update", "网站", "文档
 _SOURCE_ORDER = {"user": 0, "common": 1, "desktop": 2}
 _SPLIT = re.compile(r"[\s\-_·（）()\[\]/\\,，.。:：]+")
 
+# stop() 超时后仍在运行的线程临时收容，由 finished 信号负责回收
+_orphan_threads = []
+
+
+def _adopt_orphan_thread(thread):
+    """把运行中的线程从父对象摘出来挂到模块级列表，等它跑完再 deleteLater。"""
+    thread.setParent(None)
+    _orphan_threads.append(thread)
+
+    def _cleanup():
+        if thread in _orphan_threads:
+            _orphan_threads.remove(thread)
+        thread.deleteLater()
+
+    thread.finished.connect(_cleanup)
+
 
 def index_file() -> str:
     return os.path.join(W.config_dir(), INDEX_FILE)
@@ -211,6 +227,9 @@ class AppIndex(QObject):
         thread = self._thread
         if thread is not None and thread.isRunning():
             thread.wait(2000)
+            if thread.isRunning():
+                _adopt_orphan_thread(thread)
+        self._thread = None
 
     # -------------------------------------------------------------- scan
     def needs_scan(self) -> bool:
